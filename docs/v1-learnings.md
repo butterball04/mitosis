@@ -40,7 +40,7 @@ Things that work in v0 but need hardening for production.
 
 ### 1. Root user without password on branches
 
-Branch MySQL containers run with `MYSQL_ALLOW_EMPTY_PASSWORD=1` and expose an unauthenticated root user. This was acceptable for the PoC because access is gated by AWS security groups, but v1 should support optional per-branch authentication -- either a global branch password or per-branch generated credentials returned in the create response.
+Branch MySQL containers run with `MYSQL_ALLOW_EMPTY_PASSWORD=1` and expose an unauthenticated root user. This was acceptable for the PoC because access is gated by AWS security groups, but v1 should generate a random password per branch at creation time. The password gets returned in the `branch create` API response and CLI output alongside the connection string. This gives each branch its own credential, so even if one branch's connection string leaks, other branches and the base replica remain inaccessible. The implementation is straightforward: generate a random token during `Create()`, pass it as `MYSQL_ROOT_PASSWORD` to the Docker container, and include it in the API response. The `branch connect --shell` command can inject it automatically so the UX stays frictionless.
 
 ### 2. No TLS on the REST API
 
