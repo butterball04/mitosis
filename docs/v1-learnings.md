@@ -145,3 +145,16 @@ The `run_query` tool is defined in the v0 design with guardrails (30-second time
 - Row limit by wrapping queries or streaming with an early cutoff.
 - Result size cap by measuring serialized response size during streaming.
 - ZFS quota enforcement: refuse queries if the branch is near its disk quota (to prevent transaction log growth from filling the pool).
+
+### 11. Connection strings show private IPs unusable from local machines
+
+The `branch create` and `branch connect` commands print the EC2 private IP (e.g. `172.31.33.79:4002`) as the connection host. This only works from within the VPC. Developers connecting from their laptops need SSH tunnels and must mentally replace the host with `127.0.0.1`.
+
+v1 should solve this with a layered approach:
+
+- **`connect_host` in client config** -- a client-side override (e.g. `connect_host: 127.0.0.1`) so the CLI prints the right address for each user's setup. Tunneling users set it to `127.0.0.1`, VPN users set it to the private IP, direct users set it to the public IP or DNS.
+- **Built-in tunnel mode** -- `mitosis branch connect --tunnel <name>` establishes the SSH tunnel and MySQL connection in one step. The CLI knows the EC2 host from the API URL and the branch port from the API response.
+- **WireGuard or Tailscale VPN** -- for teams, a lightweight VPN to the branch host eliminates tunnels entirely. The advertise_address becomes the VPN IP and everything works directly.
+- **Public endpoint with TLS + auth** -- expose branch ports via a TLS-terminating reverse proxy (e.g. nginx or Caddy) with client certificate auth. Most secure, most complex, but lets developers connect from anywhere without tunnels or VPNs.
+
+The right answer depends on team size and security posture. For small teams, `connect_host` + SSH tunnel is sufficient. For larger deployments, the VPN or TLS proxy approach scales better.
