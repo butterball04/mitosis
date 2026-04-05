@@ -59,7 +59,7 @@ func createBranch(mgr *branch.Manager) http.HandlerFunc {
 			return
 		}
 
-		writeJSON(w, http.StatusCreated, branchResponse(b))
+		writeJSON(w, http.StatusCreated, branchResponse(b, mgr.AdvertiseAddress()))
 	}
 }
 
@@ -73,7 +73,7 @@ func listBranches(mgr *branch.Manager) http.HandlerFunc {
 
 		resp := make([]map[string]any, len(list))
 		for i, b := range list {
-			resp[i] = branchResponse(b)
+			resp[i] = branchResponse(b, mgr.AdvertiseAddress())
 		}
 		writeJSON(w, http.StatusOK, resp)
 	}
@@ -87,7 +87,7 @@ func getBranch(mgr *branch.Manager) http.HandlerFunc {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, branchResponse(b))
+		writeJSON(w, http.StatusOK, branchResponse(b, mgr.AdvertiseAddress()))
 	}
 }
 
@@ -131,14 +131,17 @@ func resumeBranch(mgr *branch.Manager) http.HandlerFunc {
 	}
 }
 
-func branchResponse(b *branch.Branch) map[string]any {
+func branchResponse(b *branch.Branch, host string) map[string]any {
+	if host == "" {
+		host = b.Host
+	}
 	return map[string]any{
 		"name":              b.Name,
-		"host":              b.Host,
+		"host":              host,
 		"port":              b.Port,
 		"user":              b.User,
 		"status":            b.DesiredStatus,
-		"connection_string": fmt.Sprintf("mysql://%s@%s:%d", b.User, b.Host, b.Port),
+		"connection_string": fmt.Sprintf("mysql://%s@%s:%d", b.User, host, b.Port),
 		"snapshot":          b.Snapshot,
 		"data_dir":          b.DataDir,
 		"disk_usage_bytes":  b.DiskUsage,
