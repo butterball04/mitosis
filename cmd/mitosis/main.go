@@ -6,8 +6,8 @@ import (
 	"os"
 	"text/tabwriter"
 
-	"github.com/anuragdhingra/mitosis/internal/client"
-	"github.com/anuragdhingra/mitosis/internal/config"
+	"github.com/butterball04/mitosis/internal/client"
+	"github.com/butterball04/mitosis/internal/config"
 	"github.com/spf13/cobra"
 )
 

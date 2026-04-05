@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/anuragdhingra/mitosis/internal/branch"
+	"github.com/butterball04/mitosis/internal/branch"
 	"github.com/go-chi/chi/v5"
 )
 

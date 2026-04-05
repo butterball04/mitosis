@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/anuragdhingra/mitosis/internal/config"
-	"github.com/anuragdhingra/mitosis/internal/mysql"
-	mitosync "github.com/anuragdhingra/mitosis/internal/sync"
-	"github.com/anuragdhingra/mitosis/internal/zfs"
+	"github.com/butterball04/mitosis/internal/config"
+	"github.com/butterball04/mitosis/internal/mysql"
+	mitosync "github.com/butterball04/mitosis/internal/sync"
+	"github.com/butterball04/mitosis/internal/zfs"
 	"github.com/spf13/cobra"
 )
 

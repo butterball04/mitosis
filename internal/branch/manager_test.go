@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/anuragdhingra/mitosis/internal/branch"
-	"github.com/anuragdhingra/mitosis/internal/mysql"
-	"github.com/anuragdhingra/mitosis/internal/zfs"
+	"github.com/butterball04/mitosis/internal/branch"
+	"github.com/butterball04/mitosis/internal/mysql"
+	"github.com/butterball04/mitosis/internal/zfs"
 )
 
 // --- Mocks for system boundaries ---

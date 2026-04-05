@@ -8,10 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/anuragdhingra/mitosis/internal/api"
-	"github.com/anuragdhingra/mitosis/internal/branch"
-	"github.com/anuragdhingra/mitosis/internal/mysql"
-	"github.com/anuragdhingra/mitosis/internal/zfs"
+	"github.com/butterball04/mitosis/internal/api"
+	"github.com/butterball04/mitosis/internal/branch"
+	"github.com/butterball04/mitosis/internal/mysql"
+	"github.com/butterball04/mitosis/internal/zfs"
 )
 
 // --- Mocks (same as branch tests — system boundary mocks) ---

@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/anuragdhingra/mitosis/internal/config"
-	"github.com/anuragdhingra/mitosis/internal/mysql"
-	"github.com/anuragdhingra/mitosis/internal/zfs"
+	"github.com/butterball04/mitosis/internal/config"
+	"github.com/butterball04/mitosis/internal/mysql"
+	"github.com/butterball04/mitosis/internal/zfs"
 )
 
 type Syncer struct {

@@ -1,4 +1,4 @@
-module github.com/anuragdhingra/mitosis
+module github.com/butterball04/mitosis
 
 go 1.25.0
 

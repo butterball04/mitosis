@@ -3,7 +3,7 @@ package mysql_test
 import (
 	"testing"
 
-	"github.com/anuragdhingra/mitosis/internal/mysql"
+	"github.com/butterball04/mitosis/internal/mysql"
 )
 
 func TestContainerConfigSetsCorrectImage(t *testing.T) {

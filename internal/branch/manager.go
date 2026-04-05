@@ -7,8 +7,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/anuragdhingra/mitosis/internal/mysql"
-	"github.com/anuragdhingra/mitosis/internal/zfs"
+	"github.com/butterball04/mitosis/internal/mysql"
+	"github.com/butterball04/mitosis/internal/zfs"
 )
 
 var validBranchName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$`)

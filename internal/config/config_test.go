@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/anuragdhingra/mitosis/internal/config"
+	"github.com/butterball04/mitosis/internal/config"
 )
 
 func TestLoadServerConfig(t *testing.T) {

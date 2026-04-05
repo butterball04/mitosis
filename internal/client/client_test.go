@@ -6,7 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/anuragdhingra/mitosis/internal/client"
+	"github.com/butterball04/mitosis/internal/client"
 )
 
 func newTestAPI(t *testing.T) *httptest.Server {

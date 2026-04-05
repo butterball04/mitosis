@@ -3,7 +3,7 @@ package sync_test
 import (
 	"testing"
 
-	mitosync "github.com/anuragdhingra/mitosis/internal/sync"
+	mitosync "github.com/butterball04/mitosis/internal/sync"
 )
 
 func TestParseMydumperMetadata(t *testing.T) {
