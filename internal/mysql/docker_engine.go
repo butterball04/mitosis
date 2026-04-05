@@ -183,7 +183,9 @@ func (e *dockerEngine) ensureRemoteRoot(branchName string) {
 	ctx := context.Background()
 	containerName := containerPrefix + branchName
 
-	sql := `CREATE USER IF NOT EXISTS 'root'@'%' IDENTIFIED BY '';` +
+	sql := `CREATE USER IF NOT EXISTS 'root'@'%' IDENTIFIED WITH caching_sha2_password BY '';` +
+		`ALTER USER 'root'@'%' IDENTIFIED WITH caching_sha2_password BY '';` +
+		`ALTER USER 'root'@'localhost' IDENTIFIED WITH caching_sha2_password BY '';` +
 		`GRANT ALL PRIVILEGES ON *.* TO 'root'@'%' WITH GRANT OPTION;` +
 		`FLUSH PRIVILEGES;`
 
