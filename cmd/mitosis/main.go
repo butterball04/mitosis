@@ -266,9 +266,12 @@ func statusCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			for k, v := range status {
-				fmt.Fprintf(os.Stdout, "%s: %v\n", k, v)
-			}
+			active, _ := status["branches_active"]
+			suspended, _ := status["branches_suspended"]
+			maxB, _ := status["max_branches"]
+			addr, _ := status["advertise_address"]
+			fmt.Fprintf(os.Stdout, "Branches:  %.0f running, %.0f suspended (max %.0f)\n", active, suspended, maxB)
+			fmt.Fprintf(os.Stdout, "Host:      %v\n", addr)
 			return nil
 		},
 	}

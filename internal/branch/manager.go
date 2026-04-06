@@ -62,6 +62,10 @@ func (mgr *Manager) AdvertiseAddress() string {
 	return mgr.config.AdvertiseAddress
 }
 
+func (mgr *Manager) MaxBranches() int {
+	return mgr.config.MaxBranches
+}
+
 func (mgr *Manager) Create(name string, fromSnapshot string) (*Branch, error) {
 	if !validBranchName.MatchString(name) {
 		return nil, fmt.Errorf("invalid branch name %q: must be alphanumeric with hyphens, 1-63 chars", name)

@@ -22,6 +22,7 @@ func NewRouter(mgr *branch.Manager, token string) http.Handler {
 		r.Delete("/branches/{name}", deleteBranch(mgr))
 		r.Post("/branches/{name}/suspend", suspendBranch(mgr))
 		r.Post("/branches/{name}/resume", resumeBranch(mgr))
+		r.Get("/status", getStatus(mgr))
 	})
 
 	return r
@@ -146,6 +147,27 @@ func branchResponse(b *branch.Branch, host string) map[string]any {
 		"data_dir":          b.DataDir,
 		"disk_usage_bytes":  b.DiskUsage,
 		"created_at":        b.CreatedAt,
+	}
+}
+
+func getStatus(mgr *branch.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		list, _ := mgr.List()
+		active := 0
+		suspended := 0
+		for _, b := range list {
+			if b.DesiredStatus == "running" {
+				active++
+			} else {
+				suspended++
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"branches_active":    active,
+			"branches_suspended": suspended,
+			"max_branches":       mgr.MaxBranches(),
+			"advertise_address":  mgr.AdvertiseAddress(),
+		})
 	}
 }
 
