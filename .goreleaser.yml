@@ -1,0 +1,94 @@
+# GoReleaser configuration for mitosis.
+#
+# Runs in CI on every `v*` tag push. Produces:
+#   - Cross-compiled binaries for darwin/linux × amd64/arm64
+#   - Tarballs + SHA256 checksums
+#   - Upload to s3://mitosis-releases/v<version>/
+#   - Updated Formula/mitosis.rb committed to butterball04/homebrew-tap
+#
+# The GitHub Release step is disabled — the source repo is private, so a
+# Release attached to it is inaccessible to external users. Binaries live
+# in S3 and are discovered via the Homebrew tap.
+
+version: 2
+
+project_name: mitosis
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: mitosis
+    main: ./cmd/mitosis
+    binary: mitosis
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+      - -X main.version={{ .Version }}
+      - -X main.commit={{ .Commit }}
+      - -X main.date={{ .Date }}
+
+archives:
+  - id: mitosis
+    ids: [mitosis]
+    name_template: "mitosis-{{ .Os }}-{{ .Arch }}"
+    formats: [tar.gz]
+    files:
+      - README.md
+      - LICENSE*
+
+checksum:
+  name_template: "checksums.txt"
+  algorithm: sha256
+
+# Upload archives and checksums to S3. Public read access is already
+# configured on the bucket policy side.
+blobs:
+  - provider: s3
+    region: ap-northeast-1
+    bucket: mitosis-releases
+    directory: "v{{ .Version }}"
+    ids:
+      - mitosis
+
+# Homebrew tap: GoReleaser generates Formula/mitosis.rb, commits it to
+# butterball04/homebrew-tap, and pushes. The download URLs point at the
+# public S3 bucket; SHA256 sums are computed from the built artifacts.
+brews:
+  - name: mitosis
+    ids: [mitosis]
+    repository:
+      owner: butterball04
+      name: homebrew-tap
+      branch: main
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    url_template: "https://mitosis-releases.s3.ap-northeast-1.amazonaws.com/v{{ .Version }}/{{ .ArtifactName }}"
+    directory: Formula
+    homepage: "https://github.com/butterball04/mitosis"
+    description: "Instant, isolated database branches for development"
+    license: "MIT"
+    install: |
+      bin.install "mitosis"
+    test: |
+      system "#{bin}/mitosis", "version"
+    commit_author:
+      name: butterball04
+      email: anurag.dhingra@cross-border.jp
+    commit_msg_template: "Bump mitosis formula to {{ .Tag }}"
+
+# Do not create a GitHub Release on the private source repo — the binaries
+# live in S3 and are discovered through Homebrew. A GitHub Release here
+# would be noise (inaccessible to external users, redundant with S3).
+release:
+  disable: true
+
+changelog:
+  disable: true
