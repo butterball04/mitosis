@@ -71,6 +71,7 @@ Developers / agents using the mitosis CLI
 ## Docs
 
 - [docs/getting-started.md](docs/getting-started.md): end-to-end admin and developer onboarding
+- [docs/releasing.md](docs/releasing.md): how to cut a new release
 - [docs/troubleshooting.md](docs/troubleshooting.md): common failures and fixes
 - [docs/v1.5-implementation-prompt.md](docs/v1.5-implementation-prompt.md): implementation checklist
 - [docs/v1-design.md](docs/v1-design.md): detailed design background
@@ -89,3 +90,34 @@ Developers / agents using the mitosis CLI
 ```bash
 go test ./...
 ```
+
+## Releasing
+
+Releases are fully automated. To cut a new version, push a semver tag:
+
+```bash
+# Make sure main is up to date and tests pass locally
+git checkout main
+git pull
+go test ./...
+
+# Tag the new version and push
+git tag v0.1.1
+git push origin v0.1.1
+```
+
+GitHub Actions (`.github/workflows/release.yml`) then runs [GoReleaser](https://goreleaser.com), which:
+
+1. Cross-compiles the binary for macOS and Linux on amd64 and arm64.
+2. Uploads tarballs + `checksums.txt` to `s3://mitosis-releases/v0.1.1/` (public, versioned).
+3. Rewrites `Formula/mitosis.rb` in [butterball04/homebrew-tap](https://github.com/butterball04/homebrew-tap) to point at the new version with the new SHA256s, and commits.
+
+Once the run finishes (~3 minutes), colleagues get the release with:
+
+```bash
+brew upgrade mitosis
+```
+
+**Important:** never delete or re-tag a published version. Homebrew caches SHA256s; re-tagging the same version breaks `brew upgrade` for anyone who installed the original.
+
+For operational details (rollbacks, failing CI jobs, credential rotation), see [docs/releasing.md](docs/releasing.md).
