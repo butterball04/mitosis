@@ -1,152 +1,91 @@
 # mitosis
 
-Instant, isolated database branches using ZFS copy-on-write.
+mitosis is a Go CLI and daemon that turns a synced MySQL base dataset into fast, isolated development branches using ZFS clones and per-branch Docker MySQL runtimes.
 
-## What it does
+## Install
 
-Developers and coding agents often need a full copy of a production database to safely test migrations, run destructive queries, or iterate on schema changes -- but cloning a multi-GB database is slow and expensive. mitosis solves this by combining ZFS copy-on-write snapshots with per-branch Docker MySQL containers on a single EC2 host. A one-time `mydumper` dump from RDS populates a base ZFS dataset; from there, creating a new branch is a near-instant ZFS clone plus a lightweight MySQL container, giving each consumer an isolated, writable copy of production data in seconds.
-
-## How it works
-
-RDS is dumped once to a base ZFS dataset on an EBS-backed EC2 instance. Each branch is a ZFS clone of that base, mounted into its own Docker MySQL container on a unique port. A daemon exposes a REST API that the CLI talks to for branch lifecycle operations.
-
-```
-AWS Account
-+---------------------------------------------------------------+
-|                                                               |
-|  +-----------------+        +------------------------------+  |
-|  |  RDS MySQL      |        |  EC2 Branch Host             |  |
-|  |  (production)   |--dump--|  (r6g.xlarge, Ubuntu 22.04)  |  |
-|  |                 |        |                              |  |
-|  |                 |        |  EBS gp3 Volume (/dev/xvdf)  |  |
-|  |                 |        |  +- ZFS Pool: mitosis-pool   |  |
-|  |                 |        |     +- base (MySQL datadir)  |  |
-|  |                 |        |     +- branches/feat-1       |  |
-|  |                 |        |     +- branches/debug-42     |  |
-|  |                 |        |     +- branches/test-migrate |  |
-|  |                 |        |                              |  |
-|  |                 |        |  Docker containers:          |  |
-|  |                 |        |  +------+ +------+ +------+  |  |
-|  |                 |        |  |mysql | |mysql | |mysql |  |  |
-|  |                 |        |  |:4001 | |:4002 | |:4003 |  |  |
-|  |                 |        |  +------+ +------+ +------+  |  |
-|  |                 |        |                              |  |
-|  |                 |        |  mitosis daemon:             |  |
-|  |                 |        |  +- REST API (:8400)         |  |
-|  |                 |        |  +- idle monitor             |  |
-|  +-----------------+        +------------------------------+  |
-|                                                               |
-|  Same VPC / Security Group allows EC2 -> RDS on port 3306    |
-+---------------------------------------------------------------+
-
-Team access:
-  Developers connect to the daemon REST API remotely.
-  They configure ~/.mitosis/config.yaml with the API URL + token.
-  Branch MySQL ports (4001-4010) must also be reachable.
-```
-
-## Quick start (team members)
+Via the [public Homebrew tap](https://github.com/butterball04/homebrew-tap):
 
 ```bash
-# Install
-go install ./cmd/mitosis
-
-# Configure (point to your team's mitosis daemon)
-mitosis init
-
-# Create a branch
-mitosis branch create my-feature
-
-# Connect
-mysql -h <host> -P <port> -u root
-
-# Clean up
-mitosis branch delete my-feature
+brew tap butterball04/tap
+brew install mitosis
 ```
 
-## Quick start (admin / server setup)
+This works on macOS (Intel and Apple Silicon) and Linux (amd64 and arm64) via Linuxbrew.
+
+<details>
+<summary>Alternatives</summary>
+
+**From source (requires Go and access to this private repo):**
 
 ```bash
-# Provision EC2 with Terraform
-cd infra && terraform init && terraform apply
-
-# SSH in and run setup
-# Configure
-mitosis init --server
-
-# Start sync from RDS
-mitosis sync
-
-# Start daemon
-mitosis daemon
+go install github.com/butterball04/mitosis/cmd/mitosis@latest
 ```
 
-## CLI reference
+**Direct install script** (mirrors what the Homebrew tap does, but uses the private GitHub Release endpoint; requires a `GITHUB_TOKEN` with `repo` scope):
 
-| Command | Description |
-|---|---|
-| `mitosis init` | Configure CLI to point at a remote mitosis daemon |
-| `mitosis init --server` | Configure server-side settings (RDS source, ZFS pool, ports) |
-| `mitosis sync` | Dump RDS to the base ZFS dataset via mydumper |
-| `mitosis branch create <name>` | Create a ZFS clone and start a Docker MySQL container |
-| `mitosis branch list` | List all branches with status and port info |
-| `mitosis branch connect <name>` | Print or open a MySQL connection to a branch |
-| `mitosis branch delete <name>` | Stop the container and destroy the ZFS clone |
-| `mitosis branch suspend <name>` | Stop the MySQL container but keep the ZFS clone |
-| `mitosis branch resume <name>` | Restart a suspended branch's MySQL container |
-| `mitosis status` | Show daemon health, base dataset info, and branch count |
-| `mitosis daemon` | Start the REST API server and idle monitor |
-
-## Project structure
-
-```
-mitosis/
-  cmd/mitosis/          CLI entrypoint (cobra) and daemon command
-  internal/
-    api/                REST API server (chi router)
-    branch/             Branch CRUD orchestration, port pool, state persistence
-    client/             HTTP client for CLI-to-daemon communication
-    config/             YAML config loading
-    mysql/              Docker-based MySQL container lifecycle
-    sync/               RDS -> base dataset sync via mydumper
-    zfs/                ZFS snapshot and clone operations (os/exec)
-  infra/                Terraform for EC2 + EBS provisioning
-  scripts/              Host setup scripts
-  bin/                  Pre-built binaries
-  docs/                 Design docs and specifications
+```bash
+GITHUB_TOKEN=<token> bash scripts/install.sh
 ```
 
-## Testing
+</details>
+
+## 30-second quickstart
+
+```bash
+mitosis setup           # admin-side, run once on the branch host
+mitosis sync init       # admin-side, pulls data from the source DB
+mitosis init            # client-side, configure ~/.mitosis/config.yaml
+mitosis branch create dev-demo
+mitosis branch connect dev-demo --shell
+```
+
+Full walkthrough: [docs/getting-started.md](docs/getting-started.md)
+
+## Features
+
+- Near-instant branch creation from ZFS copy-on-write clones
+- Guided server bootstrap with `mitosis setup`
+- Sync progress, background sync mode, and repair guidance
+- Branch TTL, naming policy enforcement, and idle suspension controls
+- Human-friendly CLI output plus `--json`, `--quiet`, and `--no-color` modes
+- Terraform, release scripts, and private-repo installation flow
+
+## Architecture
+
+```text
+RDS / source MySQL
+        |
+        | mydumper + replication coordinates
+        v
+EC2 host with ZFS pool
+  - base dataset
+  - branch datasets
+  - mitosis daemon API
+  - Docker MySQL containers on branch ports
+        |
+        v
+Developers / agents using the mitosis CLI
+```
+
+## Docs
+
+- [docs/getting-started.md](docs/getting-started.md): end-to-end admin and developer onboarding
+- [docs/troubleshooting.md](docs/troubleshooting.md): common failures and fixes
+- [docs/v1.5-implementation-prompt.md](docs/v1.5-implementation-prompt.md): implementation checklist
+- [docs/v1-design.md](docs/v1-design.md): detailed design background
+
+## Commands
+
+- `mitosis setup`: guided server-side configuration
+- `mitosis daemon`: run the API server and background monitors
+- `mitosis sync init|status|snapshot|repair|snapshots`: manage source sync
+- `mitosis branch create|list|connect|delete|suspend|resume`: manage database branches
+- `mitosis status`: show overall system health and policy state
+- `mitosis doctor`: diagnose host prerequisites and config issues
+
+## Development
 
 ```bash
 go test ./...
 ```
-
-Unit tests live alongside each package (e.g., `internal/zfs/zfs_test.go`). These test logic in isolation using interfaces and mocks. Integration tests that require a real ZFS pool, Docker, or MySQL are gated behind build tags or skipped when the required infrastructure is not present.
-
-## Infrastructure
-
-Terraform configuration lives in `infra/`. It provisions an EC2 instance (r6g.xlarge) with an EBS gp3 volume for the ZFS pool, security groups, and IAM roles.
-
-```bash
-# Bring up
-cd infra && terraform init && terraform apply
-
-# Tear down
-cd infra && terraform destroy
-```
-
-Sensitive values (RDS credentials, VPC IDs) go in `infra/terraform.tfvars`, which is not committed.
-
-## Current limitations (v0)
-
-- MySQL only (Aurora MySQL tested against ~28 GB)
-- Single EC2 host (no horizontal scaling)
-- No continuous replication (dump-only sync)
-- No TLS on the REST API
-- Max 10 concurrent branches
-- See `docs/v1-learnings.md` for production hardening notes
-
-## License
-
-Apache 2.0

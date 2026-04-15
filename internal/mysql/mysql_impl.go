@@ -23,13 +23,20 @@ func NewEngine(image, network string) *engine {
 
 // ContainerConfig generates the Docker container and host config for a branch.
 // Exported for testing — the actual StartBranch uses these configs with the Docker SDK.
-func (e *engine) ContainerConfig(branchName string, dataDir string, port int) (*container.Config, *container.HostConfig, string) {
+func (e *engine) ContainerConfig(branchName string, dataDir string, port int, password string) (*container.Config, *container.HostConfig, string) {
 	containerName := containerPrefix + branchName
 	serverID := port // use port as unique server-id
 
+	var envVars []string
+	if password != "" {
+		envVars = []string{fmt.Sprintf("MYSQL_ROOT_PASSWORD=%s", password)}
+	} else {
+		envVars = []string{"MYSQL_ALLOW_EMPTY_PASSWORD=1"}
+	}
+
 	containerCfg := &container.Config{
 		Image: e.image,
-		Env:   []string{"MYSQL_ALLOW_EMPTY_PASSWORD=1"},
+		Env:   envVars,
 		Cmd: []string{
 			"--innodb-file-per-table=1",
 			fmt.Sprintf("--server-id=%d", serverID),

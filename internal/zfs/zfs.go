@@ -18,4 +18,5 @@ type Manager interface {
 	PruneSnapshots(keep int) error
 	SetQuota(branchName string, quota string) error
 	ListBranchDatasets() ([]string, error)
+	GetDatasetCreationTime(branchName string) (time.Time, error)
 }

@@ -44,15 +44,21 @@ func TestMydumperCommand(t *testing.T) {
 		OutputDir:   "/mitosis/dump",
 	})
 
+	// --ssl is required for Aurora MySQL (caching_sha2_password).
+	// --routines and --events are intentionally omitted: they require
+	// privileges that RDS/Aurora refuses to grant to non-admin users.
 	want := []string{
 		"-h", "mydb.rds.amazonaws.com",
 		"-P", "3306",
 		"-u", "mitosis",
 		"-p", "secret",
 		"-t", "4",
-		"--triggers", "--routines", "--events",
+		"--ssl",
+		"--triggers",
 		"--long-query-guard", "300",
 		"--no-locks",
+		"--trx-consistency-only",
+		"--regex", `^(?!(mysql|information_schema|performance_schema|sys)\.)`,
 		"-o", "/mitosis/dump",
 	}
 

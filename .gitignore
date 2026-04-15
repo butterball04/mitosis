@@ -1,6 +1,19 @@
 bin/
+dist/
 infra/.terraform/
 infra/.terraform.lock.hcl
 infra/terraform.tfstate
 infra/terraform.tfstate.backup
 infra/terraform.tfvars
+
+# IDE settings — per-user, not shared.
+.idea/
+.vscode/
+
+# Local TLS material captured from the running server; must never be committed.
+ca.pem
+*.pem
+!infra/*.pem.example
+
+# Local design drafts — kept out of history by default. Move to docs/ when finalized.
+docs/superpowers/

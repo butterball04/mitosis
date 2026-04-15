@@ -1,0 +1,105 @@
+package secret_test
+
+import (
+	"os"
+	"testing"
+
+	"github.com/butterball04/mitosis/internal/secret"
+)
+
+func TestResolve_EnvVar(t *testing.T) {
+	const envKey = "TEST_SECRET_ENV_VAR"
+	const envVal = "my-secret-value"
+	os.Setenv(envKey, envVal)
+	t.Cleanup(func() { os.Unsetenv(envKey) })
+
+	ref := secret.SecretRef{Env: envKey}
+	val, warnings, err := ref.Resolve()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if val != envVal {
+		t.Fatalf("expected %q, got %q", envVal, val)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("expected no warnings, got %v", warnings)
+	}
+}
+
+func TestResolve_InlineValue(t *testing.T) {
+	ref := secret.SecretRef{Value: "plaintext-secret"}
+	val, warnings, err := ref.Resolve()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if val != "plaintext-secret" {
+		t.Fatalf("expected %q, got %q", "plaintext-secret", val)
+	}
+	if len(warnings) != 1 {
+		t.Fatalf("expected 1 warning, got %d", len(warnings))
+	}
+	expected := "inline value used for secret; consider using env var reference"
+	if warnings[0] != expected {
+		t.Fatalf("expected warning %q, got %q", expected, warnings[0])
+	}
+}
+
+func TestResolve_MissingEnvVar(t *testing.T) {
+	const envKey = "TEST_SECRET_MISSING_VAR"
+	os.Unsetenv(envKey) // ensure it's not set
+
+	ref := secret.SecretRef{Env: envKey}
+	_, _, err := ref.Resolve()
+	if err == nil {
+		t.Fatal("expected error for missing env var, got nil")
+	}
+	expectedMsg := `environment variable "TEST_SECRET_MISSING_VAR" is not set`
+	if err.Error() != expectedMsg {
+		t.Fatalf("expected error %q, got %q", expectedMsg, err.Error())
+	}
+}
+
+func TestResolve_BothSourcesSet(t *testing.T) {
+	ref := secret.SecretRef{Value: "inline", Env: "SOME_VAR"}
+	_, _, err := ref.Resolve()
+	if err == nil {
+		t.Fatal("expected error when both Value and Env are set, got nil")
+	}
+	expectedMsg := "secret: exactly one of value or env must be set, not both"
+	if err.Error() != expectedMsg {
+		t.Fatalf("expected error %q, got %q", expectedMsg, err.Error())
+	}
+}
+
+func TestResolve_NeitherSourceSet(t *testing.T) {
+	ref := secret.SecretRef{}
+	_, _, err := ref.Resolve()
+	if err == nil {
+		t.Fatal("expected error when neither Value nor Env is set, got nil")
+	}
+	expectedMsg := "secret: exactly one of value or env must be set"
+	if err.Error() != expectedMsg {
+		t.Fatalf("expected error %q, got %q", expectedMsg, err.Error())
+	}
+}
+
+func TestIsEmpty(t *testing.T) {
+	tests := []struct {
+		name     string
+		ref      secret.SecretRef
+		expected bool
+	}{
+		{"both empty", secret.SecretRef{}, true},
+		{"value set", secret.SecretRef{Value: "x"}, false},
+		{"env set", secret.SecretRef{Env: "X"}, false},
+		{"both set", secret.SecretRef{Value: "x", Env: "X"}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := tt.ref.IsEmpty()
+			if got != tt.expected {
+				t.Fatalf("IsEmpty() = %v, want %v", got, tt.expected)
+			}
+		})
+	}
+}

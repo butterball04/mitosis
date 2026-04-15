@@ -40,6 +40,8 @@ type BranchConfig struct {
 	IdleTimeoutMinutes int    `yaml:"idle_timeout_minutes"`
 	MaxBranches        int    `yaml:"max_branches"`
 	DefaultZFSQuota    string `yaml:"default_zfs_quota"`
+	DefaultTTL         string `yaml:"default_ttl"`
+	RequiredPrefix     string `yaml:"required_prefix"`
 }
 
 type DockerConfig struct {
@@ -57,6 +59,7 @@ type SyncConfig struct {
 	Parallelism             int `yaml:"parallelism"`
 	SnapshotIntervalMinutes int `yaml:"snapshot_interval_minutes"`
 	SnapshotRetention       int `yaml:"snapshot_retention"`
+	LongQueryGuardSeconds   int `yaml:"long_query_guard_seconds"`
 }
 
 func Load(path string) (*Config, error) {

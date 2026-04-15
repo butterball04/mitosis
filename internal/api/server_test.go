@@ -1,16 +1,18 @@
 package api_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/butterball04/mitosis/internal/api"
 	"github.com/butterball04/mitosis/internal/branch"
-	"github.com/butterball04/mitosis/internal/mysql"
+	"github.com/butterball04/mitosis/internal/connector"
 	"github.com/butterball04/mitosis/internal/zfs"
 )
 
@@ -34,8 +36,8 @@ func newMockZFS() *mockZFS {
 	}
 }
 
-func (m *mockZFS) CreateSnapshot(name string) (string, error)         { return name, nil }
-func (m *mockZFS) ListSnapshots() ([]zfs.Snapshot, error)             { return m.snapshots, nil }
+func (m *mockZFS) CreateSnapshot(name string) (string, error) { return name, nil }
+func (m *mockZFS) ListSnapshots() ([]zfs.Snapshot, error)     { return m.snapshots, nil }
 func (m *mockZFS) GetLatestSnapshot() (string, error) {
 	if len(m.snapshots) == 0 {
 		return "", fmt.Errorf("no snapshots")
@@ -47,7 +49,7 @@ func (m *mockZFS) CreateBranch(snap, name string) (string, error) {
 	m.branches[name] = mp
 	return mp, nil
 }
-func (m *mockZFS) DestroyBranch(name string) error  { delete(m.branches, name); return nil }
+func (m *mockZFS) DestroyBranch(name string) error           { delete(m.branches, name); return nil }
 func (m *mockZFS) GetBranchDiskUsage(string) (uint64, error) { return 1024, nil }
 func (m *mockZFS) PruneSnapshots(int) error                  { return nil }
 func (m *mockZFS) SetQuota(name, quota string) error {
@@ -55,32 +57,86 @@ func (m *mockZFS) SetQuota(name, quota string) error {
 	return nil
 }
 func (m *mockZFS) ListBranchDatasets() ([]string, error) { return m.branchDatasets, nil }
+func (m *mockZFS) GetDatasetCreationTime(string) (time.Time, error) {
+	return time.Now().Add(-10 * time.Minute), nil
+}
 
-type mockMySQL struct {
+type mockRuntime struct {
 	running map[string]bool
 }
 
-func newMockMySQL() *mockMySQL {
-	return &mockMySQL{running: make(map[string]bool)}
+func newMockRuntime() *mockRuntime {
+	return &mockRuntime{running: make(map[string]bool)}
 }
 
-func (m *mockMySQL) StartBranch(name, dataDir string, port int) (*mysql.BranchInstance, error) {
-	m.running[name] = true
-	return &mysql.BranchInstance{
-		Name: name, ContainerID: "container-" + name, Port: port, DataDir: dataDir, Status: "running",
-	}, nil
+func (m *mockRuntime) CreateBranch(_ context.Context, req connector.CreateBranchRequest) (*connector.BranchRuntimeInstance, error) {
+	m.running[req.BranchName] = true
+	return &connector.BranchRuntimeInstance{ContainerID: "container-" + req.BranchName}, nil
 }
-func (m *mockMySQL) StopBranch(name string) error                       { delete(m.running, name); return nil }
-func (m *mockMySQL) IsReady(name string) bool                           { return m.running[name] }
-func (m *mockMySQL) GetActiveConnections(string, int) (int, error)      { return 0, nil }
-func (m *mockMySQL) ListContainers(string) ([]mysql.ContainerInfo, error) { return nil, nil }
+func (m *mockRuntime) DeleteBranch(_ context.Context, name string) error {
+	delete(m.running, name)
+	return nil
+}
+func (m *mockRuntime) SuspendBranch(_ context.Context, name string) error {
+	delete(m.running, name)
+	return nil
+}
+func (m *mockRuntime) ResumeBranch(_ context.Context, req connector.CreateBranchRequest) (*connector.BranchRuntimeInstance, error) {
+	m.running[req.BranchName] = true
+	return &connector.BranchRuntimeInstance{ContainerID: "container-" + req.BranchName}, nil
+}
+func (m *mockRuntime) IsBranchReady(_ context.Context, name string) bool { return m.running[name] }
+func (m *mockRuntime) GetActiveConnections(_ context.Context, _ string, _ int) (int, error) {
+	return 0, nil
+}
+
+// --- Mock SyncHandler ---
+
+type mockSyncHandler struct {
+	initCalled     bool
+	initForce      bool
+	initBackground bool
+	initErr        error
+	snapshotCalled bool
+	snapshotErr    error
+	repairCalled   bool
+	repairErr      error
+	state          branch.SyncState
+}
+
+func (m *mockSyncHandler) Init(force bool, background bool) error {
+	m.initCalled = true
+	m.initForce = force
+	m.initBackground = background
+	return m.initErr
+}
+
+func (m *mockSyncHandler) Snapshot() error {
+	m.snapshotCalled = true
+	return m.snapshotErr
+}
+
+func (m *mockSyncHandler) Repair() error {
+	m.repairCalled = true
+	return m.repairErr
+}
+
+func (m *mockSyncHandler) Status() branch.SyncState {
+	return m.state
+}
 
 // --- Helpers ---
 
 func newTestServer(t *testing.T) *httptest.Server {
 	t.Helper()
+	ts, _ := newTestServerWithManager(t)
+	return ts
+}
+
+func newTestServerWithManager(t *testing.T) (*httptest.Server, *branch.Manager) {
+	t.Helper()
 	z := newMockZFS()
-	m := newMockMySQL()
+	m := newMockRuntime()
 	mgr := branch.NewManager(z, m, branch.ManagerConfig{
 		PortRangeStart:   4001,
 		PortRangeEnd:     4010,
@@ -89,7 +145,25 @@ func newTestServer(t *testing.T) *httptest.Server {
 		AdvertiseAddress: "10.0.1.50",
 	})
 	handler := api.NewRouter(mgr, "test-token")
-	return httptest.NewServer(handler)
+	return httptest.NewServer(handler), mgr
+}
+
+func newTestServerWithSync(t *testing.T) (*httptest.Server, *branch.Manager, *mockSyncHandler) {
+	t.Helper()
+	z := newMockZFS()
+	m := newMockRuntime()
+	mgr := branch.NewManager(z, m, branch.ManagerConfig{
+		PortRangeStart:   4001,
+		PortRangeEnd:     4010,
+		MaxBranches:      10,
+		DefaultZFSQuota:  "10G",
+		AdvertiseAddress: "10.0.1.50",
+	})
+	sh := &mockSyncHandler{
+		state: branch.SyncState{Phase: branch.SyncPhaseIdle},
+	}
+	handler := api.NewRouter(mgr, "test-token", api.WithSyncHandler(sh))
+	return httptest.NewServer(handler), mgr, sh
 }
 
 func doRequest(t *testing.T, method, url, body, token string) *http.Response {
@@ -107,6 +181,14 @@ func doRequest(t *testing.T, method, url, body, token string) *http.Response {
 		t.Fatal(err)
 	}
 	return resp
+}
+
+// parseErrorResponse decodes the structured error envelope.
+func parseErrorResponse(t *testing.T, resp *http.Response) map[string]any {
+	t.Helper()
+	var result map[string]any
+	json.NewDecoder(resp.Body).Decode(&result)
+	return result
 }
 
 // --- Tests ---
@@ -134,8 +216,36 @@ func TestCreateBranchEndpoint(t *testing.T) {
 	if result["port"] != float64(4001) {
 		t.Errorf("port = %v, want 4001", result["port"])
 	}
-	if result["connection_string"] != "mysql://root@10.0.1.50:4001" {
-		t.Errorf("connection_string = %v, want mysql://root@10.0.1.50:4001", result["connection_string"])
+	// Create response includes credentials (username, password, connection_string with password)
+	if result["username"] != "root" {
+		t.Errorf("username = %v, want root", result["username"])
+	}
+	// Password may be empty if credential generation (4.1) isn't wired yet
+	if _, ok := result["password"]; !ok {
+		t.Error("password field should be present in create response")
+	}
+	connStr, _ := result["connection_string"].(string)
+	if !strings.HasPrefix(connStr, "mysql://root:") {
+		t.Errorf("connection_string = %v, want prefix mysql://root:", result["connection_string"])
+	}
+}
+
+func TestCreateBranchEndpointAcceptsTTL(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+
+	resp := doRequest(t, "POST", ts.URL+"/api/v1/branches", `{"name":"feat-ttl","ttl":"1h"}`, "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusCreated)
+	}
+
+	var result map[string]any
+	json.NewDecoder(resp.Body).Decode(&result)
+
+	if result["expires_at"] == nil || result["expires_at"] == "" {
+		t.Fatalf("expires_at = %v, want a non-empty timestamp", result["expires_at"])
 	}
 }
 
@@ -233,6 +343,201 @@ func TestSuspendAndResumeEndpoints(t *testing.T) {
 	}
 }
 
+// --- Connect endpoint tests ---
+
+func TestConnectEndpointReturnsCredentials(t *testing.T) {
+	ts, mgr := newTestServerWithManager(t)
+	defer ts.Close()
+
+	// Create a branch
+	doRequest(t, "POST", ts.URL+"/api/v1/branches", `{"name":"feat-1"}`, "test-token")
+
+	// Set credentials on the branch (simulating credential generation)
+	mgr.SetCredentials("feat-1", branch.BranchCredentials{
+		Username: "br_feat_1",
+		Password: "s3cret-pass",
+	})
+
+	resp := doRequest(t, "POST", ts.URL+"/api/v1/branches/feat-1/connect", "", "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+
+	var result map[string]any
+	json.NewDecoder(resp.Body).Decode(&result)
+
+	if result["name"] != "feat-1" {
+		t.Errorf("name = %v, want feat-1", result["name"])
+	}
+	if result["host"] != "10.0.1.50" {
+		t.Errorf("host = %v, want 10.0.1.50", result["host"])
+	}
+	if result["port"] != float64(4001) {
+		t.Errorf("port = %v, want 4001", result["port"])
+	}
+	if result["username"] != "br_feat_1" {
+		t.Errorf("username = %v, want br_feat_1", result["username"])
+	}
+	if result["password"] != "s3cret-pass" {
+		t.Errorf("password = %v, want s3cret-pass", result["password"])
+	}
+	wantConn := "mysql://br_feat_1:s3cret-pass@10.0.1.50:4001"
+	if result["connection_string"] != wantConn {
+		t.Errorf("connection_string = %v, want %v", result["connection_string"], wantConn)
+	}
+}
+
+func TestConnectEndpoint404ForNonexistent(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+
+	resp := doRequest(t, "POST", ts.URL+"/api/v1/branches/no-such-branch/connect", "", "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusNotFound)
+	}
+
+	var result map[string]any
+	json.NewDecoder(resp.Body).Decode(&result)
+	errObj, _ := result["error"].(map[string]any)
+	if errObj == nil {
+		t.Fatal("expected structured error envelope")
+	}
+	if errObj["code"] != "branch_not_found" {
+		t.Errorf("error code = %v, want branch_not_found", errObj["code"])
+	}
+}
+
+func TestConnectEndpointErrorForSuspended(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+
+	// Create and suspend
+	doRequest(t, "POST", ts.URL+"/api/v1/branches", `{"name":"feat-1"}`, "test-token")
+	doRequest(t, "POST", ts.URL+"/api/v1/branches/feat-1/suspend", "", "test-token")
+
+	resp := doRequest(t, "POST", ts.URL+"/api/v1/branches/feat-1/connect", "", "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusConflict)
+	}
+
+	var result map[string]any
+	json.NewDecoder(resp.Body).Decode(&result)
+	errObj, ok := result["error"].(map[string]any)
+	if !ok {
+		t.Fatal("expected structured error object in response")
+	}
+	if errObj["code"] != "branch_suspended" {
+		t.Errorf("error.code = %v, want branch_suspended", errObj["code"])
+	}
+	if result["hint"] == nil || result["hint"] == "" {
+		t.Error("expected hint in response for suspended branch")
+	}
+	hint, _ := result["hint"].(string)
+	if !strings.Contains(hint, "resume") {
+		t.Errorf("hint = %v, want it to mention 'resume'", hint)
+	}
+}
+
+// --- Credential redaction tests ---
+
+func TestCreateEndpointIncludesCredentials(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+
+	resp := doRequest(t, "POST", ts.URL+"/api/v1/branches", `{"name":"feat-1"}`, "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusCreated)
+	}
+
+	var result map[string]any
+	json.NewDecoder(resp.Body).Decode(&result)
+
+	// Create response must include username and password fields
+	if _, ok := result["username"]; !ok {
+		t.Error("create response should include 'username' field")
+	}
+	if _, ok := result["password"]; !ok {
+		t.Error("create response should include 'password' field")
+	}
+}
+
+func TestListEndpointDoesNotIncludePassword(t *testing.T) {
+	ts, mgr := newTestServerWithManager(t)
+	defer ts.Close()
+
+	doRequest(t, "POST", ts.URL+"/api/v1/branches", `{"name":"feat-1"}`, "test-token")
+
+	// Set credentials so there's a real password to potentially leak
+	mgr.SetCredentials("feat-1", branch.BranchCredentials{
+		Username: "br_feat_1",
+		Password: "s3cret-pass",
+	})
+
+	resp := doRequest(t, "GET", ts.URL+"/api/v1/branches", "", "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+
+	var result []map[string]any
+	json.NewDecoder(resp.Body).Decode(&result)
+
+	if len(result) != 1 {
+		t.Fatalf("got %d branches, want 1", len(result))
+	}
+
+	b := result[0]
+	if _, ok := b["password"]; ok {
+		t.Error("list response should NOT include 'password' field")
+	}
+	// connection_string in list should NOT contain password
+	connStr, _ := b["connection_string"].(string)
+	if strings.Contains(connStr, "s3cret-pass") {
+		t.Errorf("list connection_string should not contain password, got %v", connStr)
+	}
+}
+
+func TestGetEndpointDoesNotIncludePassword(t *testing.T) {
+	ts, mgr := newTestServerWithManager(t)
+	defer ts.Close()
+
+	doRequest(t, "POST", ts.URL+"/api/v1/branches", `{"name":"feat-1"}`, "test-token")
+
+	// Set credentials so there's a real password to potentially leak
+	mgr.SetCredentials("feat-1", branch.BranchCredentials{
+		Username: "br_feat_1",
+		Password: "s3cret-pass",
+	})
+
+	resp := doRequest(t, "GET", ts.URL+"/api/v1/branches/feat-1", "", "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+
+	var result map[string]any
+	json.NewDecoder(resp.Body).Decode(&result)
+
+	if _, ok := result["password"]; ok {
+		t.Error("get response should NOT include 'password' field")
+	}
+	// connection_string in get should NOT contain password
+	connStr, _ := result["connection_string"].(string)
+	if strings.Contains(connStr, "s3cret-pass") {
+		t.Errorf("get connection_string should not contain password, got %v", connStr)
+	}
+}
+
 func TestAuthRejectsUnauthorized(t *testing.T) {
 	ts := newTestServer(t)
 	defer ts.Close()
@@ -249,5 +554,401 @@ func TestAuthRejectsUnauthorized(t *testing.T) {
 	defer resp2.Body.Close()
 	if resp2.StatusCode != http.StatusUnauthorized {
 		t.Errorf("wrong token: status = %d, want %d", resp2.StatusCode, http.StatusUnauthorized)
+	}
+}
+
+// --- Sync API tests ---
+
+func TestSyncInitEndpoint(t *testing.T) {
+	ts, _, sh := newTestServerWithSync(t)
+	defer ts.Close()
+
+	resp := doRequest(t, "POST", ts.URL+"/api/v1/sync/init", `{"force": false}`, "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+
+	if !sh.initCalled {
+		t.Error("expected Init to be called")
+	}
+	if sh.initForce {
+		t.Error("expected force=false")
+	}
+	if sh.initBackground {
+		t.Error("expected background=false")
+	}
+}
+
+func TestSyncInitForceEndpoint(t *testing.T) {
+	ts, _, sh := newTestServerWithSync(t)
+	defer ts.Close()
+
+	resp := doRequest(t, "POST", ts.URL+"/api/v1/sync/init", `{"force": true}`, "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+
+	if !sh.initCalled {
+		t.Error("expected Init to be called")
+	}
+	if !sh.initForce {
+		t.Error("expected force=true")
+	}
+}
+
+func TestSyncInitBackgroundEndpoint(t *testing.T) {
+	ts, _, sh := newTestServerWithSync(t)
+	defer ts.Close()
+
+	resp := doRequest(t, "POST", ts.URL+"/api/v1/sync/init", `{"force": false, "background": true}`, "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+
+	if !sh.initCalled {
+		t.Error("expected Init to be called")
+	}
+	if !sh.initBackground {
+		t.Error("expected background=true")
+	}
+}
+
+func TestSyncInitError(t *testing.T) {
+	ts, _, sh := newTestServerWithSync(t)
+	defer ts.Close()
+
+	sh.initErr = fmt.Errorf("cannot init sync while phase is %q", "dumping")
+
+	resp := doRequest(t, "POST", ts.URL+"/api/v1/sync/init", `{}`, "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
+	}
+
+	result := parseErrorResponse(t, resp)
+	errObj, _ := result["error"].(map[string]any)
+	if errObj == nil {
+		t.Fatal("expected structured error")
+	}
+	if errObj["code"] != "sync_failed" {
+		t.Errorf("error code = %v, want sync_failed", errObj["code"])
+	}
+}
+
+func TestSyncInitConflict(t *testing.T) {
+	ts, _, sh := newTestServerWithSync(t)
+	defer ts.Close()
+
+	sh.initErr = fmt.Errorf("another sync operation is in progress")
+
+	resp := doRequest(t, "POST", ts.URL+"/api/v1/sync/init", `{}`, "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusConflict)
+	}
+
+	result := parseErrorResponse(t, resp)
+	errObj, _ := result["error"].(map[string]any)
+	if errObj == nil {
+		t.Fatal("expected structured error")
+	}
+	if errObj["code"] != "sync_conflict" {
+		t.Errorf("error code = %v, want sync_conflict", errObj["code"])
+	}
+}
+
+func TestSyncStatusEndpoint(t *testing.T) {
+	ts, _, sh := newTestServerWithSync(t)
+	defer ts.Close()
+
+	sh.state = branch.SyncState{
+		Phase:                     branch.SyncPhaseReady,
+		ErrorClass:                "",
+		TablesTotal:               42,
+		TablesCompleted:           17,
+		BytesTotal:                1024,
+		BytesTransferred:          512,
+		ThroughputBytesPerSec:     64,
+		EstimatedRemainingSeconds: 8,
+	}
+
+	resp := doRequest(t, "GET", ts.URL+"/api/v1/sync/status", "", "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+
+	var result map[string]any
+	json.NewDecoder(resp.Body).Decode(&result)
+	if result["phase"] != "ready" {
+		t.Errorf("phase = %v, want ready", result["phase"])
+	}
+	if result["tables_total"] != float64(42) {
+		t.Errorf("tables_total = %v, want 42", result["tables_total"])
+	}
+	if result["tables_completed"] != float64(17) {
+		t.Errorf("tables_completed = %v, want 17", result["tables_completed"])
+	}
+	if result["bytes_total"] != float64(1024) {
+		t.Errorf("bytes_total = %v, want 1024", result["bytes_total"])
+	}
+	if result["bytes_transferred"] != float64(512) {
+		t.Errorf("bytes_transferred = %v, want 512", result["bytes_transferred"])
+	}
+	if result["throughput_bytes_per_sec"] != float64(64) {
+		t.Errorf("throughput_bytes_per_sec = %v, want 64", result["throughput_bytes_per_sec"])
+	}
+	if result["estimated_remaining_seconds"] != float64(8) {
+		t.Errorf("estimated_remaining_seconds = %v, want 8", result["estimated_remaining_seconds"])
+	}
+}
+
+func TestSyncSnapshotEndpoint(t *testing.T) {
+	ts, _, sh := newTestServerWithSync(t)
+	defer ts.Close()
+
+	resp := doRequest(t, "POST", ts.URL+"/api/v1/sync/snapshot", "", "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+
+	if !sh.snapshotCalled {
+		t.Error("expected Snapshot to be called")
+	}
+}
+
+func TestSyncSnapshotError(t *testing.T) {
+	ts, _, sh := newTestServerWithSync(t)
+	defer ts.Close()
+
+	sh.snapshotErr = fmt.Errorf("cannot snapshot: sync phase is %q, must be %q", "idle", "ready")
+
+	resp := doRequest(t, "POST", ts.URL+"/api/v1/sync/snapshot", "", "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
+	}
+}
+
+func TestSyncRepairEndpoint(t *testing.T) {
+	ts, _, sh := newTestServerWithSync(t)
+	defer ts.Close()
+
+	resp := doRequest(t, "POST", ts.URL+"/api/v1/sync/repair", "", "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+
+	if !sh.repairCalled {
+		t.Error("expected Repair to be called")
+	}
+}
+
+func TestSyncRepairError(t *testing.T) {
+	ts, _, sh := newTestServerWithSync(t)
+	defer ts.Close()
+
+	sh.repairErr = fmt.Errorf("cannot repair: error class is %q, only %q errors are repairable", "dump", "replication")
+
+	resp := doRequest(t, "POST", ts.URL+"/api/v1/sync/repair", "", "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
+	}
+
+	result := parseErrorResponse(t, resp)
+	errObj, _ := result["error"].(map[string]any)
+	if errObj == nil {
+		t.Fatal("expected structured error")
+	}
+	if errObj["code"] != "repair_failed" {
+		t.Errorf("error code = %v, want repair_failed", errObj["code"])
+	}
+}
+
+// --- Snapshot list tests ---
+
+func TestListSnapshotsEndpoint(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+
+	resp := doRequest(t, "GET", ts.URL+"/api/v1/snapshots", "", "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+
+	var result []map[string]any
+	json.NewDecoder(resp.Body).Decode(&result)
+
+	if len(result) != 1 {
+		t.Fatalf("got %d snapshots, want 1", len(result))
+	}
+	if result[0]["name"] != "mitosis-pool/base@snap-20260406-140000" {
+		t.Errorf("snapshot name = %v, want mitosis-pool/base@snap-20260406-140000", result[0]["name"])
+	}
+}
+
+// --- Enhanced status tests ---
+
+func TestStatusEndpointIncludesSyncPhase(t *testing.T) {
+	ts, _, sh := newTestServerWithSync(t)
+	defer ts.Close()
+
+	sh.state = branch.SyncState{Phase: branch.SyncPhaseReady}
+
+	resp := doRequest(t, "GET", ts.URL+"/api/v1/status", "", "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+
+	var result map[string]any
+	json.NewDecoder(resp.Body).Decode(&result)
+
+	if result["connector_type"] != "mysql" {
+		t.Errorf("connector_type = %v, want mysql", result["connector_type"])
+	}
+	if result["sync_phase"] != "ready" {
+		t.Errorf("sync_phase = %v, want ready", result["sync_phase"])
+	}
+	if result["branches_total"] != float64(0) {
+		t.Errorf("branches_total = %v, want 0", result["branches_total"])
+	}
+}
+
+func TestStatusEndpointWithoutSyncHandler(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+
+	resp := doRequest(t, "GET", ts.URL+"/api/v1/status", "", "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+
+	var result map[string]any
+	json.NewDecoder(resp.Body).Decode(&result)
+
+	// Should still work, using sync state from manager
+	if result["connector_type"] != "mysql" {
+		t.Errorf("connector_type = %v, want mysql", result["connector_type"])
+	}
+	// Default sync phase is empty string (zero value)
+	if _, ok := result["sync_phase"]; !ok {
+		t.Error("sync_phase field should be present")
+	}
+}
+
+func TestStatusEndpointIncludesPolicySettings(t *testing.T) {
+	z := newMockZFS()
+	m := newMockRuntime()
+	mgr := branch.NewManager(z, m, branch.ManagerConfig{
+		PortRangeStart:     4001,
+		PortRangeEnd:       4010,
+		MaxBranches:        10,
+		DefaultZFSQuota:    "10G",
+		DefaultTTL:         72 * time.Hour,
+		RequiredPrefix:     "dev-",
+		AdvertiseAddress:   "10.0.1.50",
+		IdleTimeoutMinutes: 60,
+	})
+	ts := httptest.NewServer(api.NewRouter(mgr, "test-token"))
+	defer ts.Close()
+
+	resp := doRequest(t, "GET", ts.URL+"/api/v1/status", "", "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+
+	var result map[string]any
+	json.NewDecoder(resp.Body).Decode(&result)
+
+	if result["default_ttl"] != "72h0m0s" {
+		t.Errorf("default_ttl = %v, want 72h0m0s", result["default_ttl"])
+	}
+	if result["required_prefix"] != "dev-" {
+		t.Errorf("required_prefix = %v, want dev-", result["required_prefix"])
+	}
+	if result["idle_timeout_minutes"] != float64(60) {
+		t.Errorf("idle_timeout_minutes = %v, want 60", result["idle_timeout_minutes"])
+	}
+}
+
+// --- Structured error format tests ---
+
+func TestErrorResponseFormat(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+
+	// Get a non-existent branch to trigger an error
+	resp := doRequest(t, "GET", ts.URL+"/api/v1/branches/nonexistent", "", "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusNotFound)
+	}
+
+	var result map[string]any
+	json.NewDecoder(resp.Body).Decode(&result)
+
+	errObj, ok := result["error"].(map[string]any)
+	if !ok {
+		t.Fatal("expected 'error' to be a structured object")
+	}
+	if errObj["code"] != "branch_not_found" {
+		t.Errorf("error.code = %v, want branch_not_found", errObj["code"])
+	}
+	if errObj["message"] == nil || errObj["message"] == "" {
+		t.Error("error.message should not be empty")
+	}
+	if errObj["status"] != float64(404) {
+		t.Errorf("error.status = %v, want 404", errObj["status"])
+	}
+	if result["hint"] == nil || result["hint"] == "" {
+		t.Error("expected hint in structured error response")
+	}
+}
+
+func TestAuthErrorFormat(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+
+	resp := doRequest(t, "GET", ts.URL+"/api/v1/branches", "", "")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusUnauthorized)
+	}
+
+	var result map[string]any
+	json.NewDecoder(resp.Body).Decode(&result)
+
+	errObj, ok := result["error"].(map[string]any)
+	if !ok {
+		t.Fatal("expected 'error' to be a structured object")
+	}
+	if errObj["code"] != "unauthorized" {
+		t.Errorf("error.code = %v, want unauthorized", errObj["code"])
 	}
 }

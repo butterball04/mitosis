@@ -8,7 +8,7 @@ import (
 
 func TestContainerConfigSetsCorrectImage(t *testing.T) {
 	e := mysql.NewEngine("mitosis/mysql:8.0", "mitosis-net")
-	cfg, _, _ := e.ContainerConfig("feat-1", "/mitosis/branches/feat-1", 4001)
+	cfg, _, _ := e.ContainerConfig("feat-1", "/mitosis/branches/feat-1", 4001, "")
 
 	if cfg.Image != "mitosis/mysql:8.0" {
 		t.Errorf("Image = %q, want %q", cfg.Image, "mitosis/mysql:8.0")
@@ -17,7 +17,7 @@ func TestContainerConfigSetsCorrectImage(t *testing.T) {
 
 func TestContainerConfigSetsEmptyPassword(t *testing.T) {
 	e := mysql.NewEngine("mitosis/mysql:8.0", "mitosis-net")
-	cfg, _, _ := e.ContainerConfig("feat-1", "/mitosis/branches/feat-1", 4001)
+	cfg, _, _ := e.ContainerConfig("feat-1", "/mitosis/branches/feat-1", 4001, "")
 
 	found := false
 	for _, env := range cfg.Env {
@@ -32,7 +32,7 @@ func TestContainerConfigSetsEmptyPassword(t *testing.T) {
 
 func TestContainerConfigSetsMySQLFlags(t *testing.T) {
 	e := mysql.NewEngine("mitosis/mysql:8.0", "mitosis-net")
-	cfg, _, _ := e.ContainerConfig("feat-1", "/mitosis/branches/feat-1", 4001)
+	cfg, _, _ := e.ContainerConfig("feat-1", "/mitosis/branches/feat-1", 4001, "")
 
 	wantFlags := []string{
 		"--innodb-file-per-table=1",
@@ -57,7 +57,7 @@ func TestContainerConfigSetsMySQLFlags(t *testing.T) {
 
 func TestContainerConfigBindsDataDir(t *testing.T) {
 	e := mysql.NewEngine("mitosis/mysql:8.0", "mitosis-net")
-	_, hostCfg, _ := e.ContainerConfig("feat-1", "/mitosis/branches/feat-1", 4001)
+	_, hostCfg, _ := e.ContainerConfig("feat-1", "/mitosis/branches/feat-1", 4001, "")
 
 	wantBind := "/mitosis/branches/feat-1:/var/lib/mysql"
 	found := false
@@ -73,7 +73,7 @@ func TestContainerConfigBindsDataDir(t *testing.T) {
 
 func TestContainerConfigMapsPort(t *testing.T) {
 	e := mysql.NewEngine("mitosis/mysql:8.0", "mitosis-net")
-	_, hostCfg, _ := e.ContainerConfig("feat-1", "/mitosis/branches/feat-1", 4001)
+	_, hostCfg, _ := e.ContainerConfig("feat-1", "/mitosis/branches/feat-1", 4001, "")
 
 	bindings := hostCfg.PortBindings["3306/tcp"]
 	if len(bindings) != 1 {
@@ -121,9 +121,31 @@ func TestBaseContainerConfigUsesUnlessStoppedRestart(t *testing.T) {
 
 func TestBranchContainerDoesNotAutoRestart(t *testing.T) {
 	e := mysql.NewEngine("mitosis/mysql:8.0", "mitosis-net")
-	_, hostCfg, _ := e.ContainerConfig("feat-1", "/mitosis/branches/feat-1", 4001)
+	_, hostCfg, _ := e.ContainerConfig("feat-1", "/mitosis/branches/feat-1", 4001, "")
 
 	if hostCfg.RestartPolicy.Name != "no" {
 		t.Errorf("RestartPolicy = %q, want %q", hostCfg.RestartPolicy.Name, "no")
+	}
+}
+
+func TestContainerConfigSetsRootPassword(t *testing.T) {
+	e := mysql.NewEngine("mitosis/mysql:8.0", "mitosis-net")
+	cfg, _, _ := e.ContainerConfig("feat-1", "/mitosis/branches/feat-1", 4001, "s3cret-pw")
+
+	found := false
+	for _, env := range cfg.Env {
+		if env == "MYSQL_ROOT_PASSWORD=s3cret-pw" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("MYSQL_ROOT_PASSWORD=s3cret-pw not in Env, got %v", cfg.Env)
+	}
+
+	// Should NOT have MYSQL_ALLOW_EMPTY_PASSWORD when password is set
+	for _, env := range cfg.Env {
+		if env == "MYSQL_ALLOW_EMPTY_PASSWORD=1" {
+			t.Error("MYSQL_ALLOW_EMPTY_PASSWORD=1 should not be set when password is provided")
+		}
 	}
 }

@@ -58,3 +58,9 @@ variable "ebs_device" {
   type        = string
   default     = "/dev/xvdf"
 }
+
+variable "mitosis_version" {
+  description = "Version tag to install on the host after SSH (default: latest)"
+  type        = string
+  default     = "latest"
+}

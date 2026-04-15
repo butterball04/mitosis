@@ -25,7 +25,7 @@ func NewDockerEngine(image, network string) (Engine, error) {
 	return &dockerEngine{image: image, network: network, client: cli}, nil
 }
 
-func (e *dockerEngine) StartBranch(branchName string, dataDir string, port int) (*BranchInstance, error) {
+func (e *dockerEngine) StartBranch(branchName string, dataDir string, port int, password string) (*BranchInstance, error) {
 	ctx := context.Background()
 	containerName := containerPrefix + branchName
 	serverID := port
@@ -36,9 +36,16 @@ func (e *dockerEngine) StartBranch(branchName string, dataDir string, port int) 
 	// Remove auto.cnf to force new server UUID
 	// This is handled by the caller (branch manager) before calling StartBranch
 
+	var envVars []string
+	if password != "" {
+		envVars = []string{fmt.Sprintf("MYSQL_ROOT_PASSWORD=%s", password)}
+	} else {
+		envVars = []string{"MYSQL_ALLOW_EMPTY_PASSWORD=1"}
+	}
+
 	containerCfg := &container.Config{
 		Image: e.image,
-		Env:   []string{"MYSQL_ALLOW_EMPTY_PASSWORD=1"},
+		Env:   envVars,
 		Cmd: []string{
 			"--innodb-file-per-table=1",
 			fmt.Sprintf("--server-id=%d", serverID),
@@ -77,8 +84,9 @@ func (e *dockerEngine) StartBranch(branchName string, dataDir string, port int) 
 		return nil, fmt.Errorf("mysql not ready: %w", err)
 	}
 
-	// Ensure root@% exists so branches accept connections from outside the container
-	e.ensureRemoteRoot(branchName)
+	// Ensure root@% exists with the correct password so branches accept
+	// connections from outside the Docker container.
+	e.ensureRemoteRoot(branchName, password)
 
 	return &BranchInstance{
 		Name:        branchName,
@@ -176,18 +184,23 @@ func (e *dockerEngine) waitForReady(branchName string, timeout time.Duration) er
 	return fmt.Errorf("mysql not ready after %s", timeout)
 }
 
-// ensureRemoteRoot creates root@% if it doesn't exist, so branches accept
-// connections from outside the Docker container. Best-effort — if base dataset
-// already has root@%, this is a no-op.
-func (e *dockerEngine) ensureRemoteRoot(branchName string) {
+// ensureRemoteRoot creates root@% with the given password so branches accept
+// connections from outside the Docker container.
+func (e *dockerEngine) ensureRemoteRoot(branchName string, password string) {
 	ctx := context.Background()
 	containerName := containerPrefix + branchName
 
-	sql := `CREATE USER IF NOT EXISTS 'root'@'%' IDENTIFIED WITH caching_sha2_password BY '';` +
-		`ALTER USER 'root'@'%' IDENTIFIED WITH caching_sha2_password BY '';` +
-		`ALTER USER 'root'@'localhost' IDENTIFIED WITH caching_sha2_password BY '';` +
-		`GRANT ALL PRIVILEGES ON *.* TO 'root'@'%' WITH GRANT OPTION;` +
-		`FLUSH PRIVILEGES;`
+	// Use the generated password for root@% and root@localhost.
+	// We connect locally (inside container) as root with no password first,
+	// since the data dir was cloned from a snapshot where root@localhost has empty password.
+	sql := fmt.Sprintf(
+		`CREATE USER IF NOT EXISTS 'root'@'%%' IDENTIFIED WITH caching_sha2_password BY '%s';`+
+			`ALTER USER 'root'@'%%' IDENTIFIED WITH caching_sha2_password BY '%s';`+
+			`ALTER USER 'root'@'localhost' IDENTIFIED WITH caching_sha2_password BY '%s';`+
+			`GRANT ALL PRIVILEGES ON *.* TO 'root'@'%%' WITH GRANT OPTION;`+
+			`FLUSH PRIVILEGES;`,
+		password, password, password,
+	)
 
 	execCfg := container.ExecOptions{
 		Cmd:          []string{"mysql", "-u", "root", "-e", sql},

@@ -18,7 +18,7 @@ type ContainerInfo struct {
 }
 
 type Engine interface {
-	StartBranch(branchName string, dataDir string, port int) (*BranchInstance, error)
+	StartBranch(branchName string, dataDir string, port int, password string) (*BranchInstance, error)
 	StopBranch(branchName string) error
 	IsReady(branchName string) bool
 	GetActiveConnections(branchName string, port int) (int, error)

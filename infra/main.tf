@@ -52,7 +52,7 @@ resource "aws_security_group" "mitosis" {
   ingress {
     description = "Branch MySQL ports"
     from_port   = 4001
-    to_port     = 4010
+    to_port     = 4050
     protocol    = "tcp"
     cidr_blocks = var.allowed_cidrs
   }

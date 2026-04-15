@@ -145,6 +145,19 @@ func (m *zfsManager) ListBranchDatasets() ([]string, error) {
 	return ParseDatasetList(string(out), m.branchPrefix)
 }
 
+func (m *zfsManager) GetDatasetCreationTime(branchName string) (time.Time, error) {
+	dataset := fmt.Sprintf("%s/%s", m.branchPrefix, branchName)
+	out, err := m.runner.Run("zfs", "get", "-Hp", "-o", "value", "creation", dataset)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("zfs get creation %s: %w", dataset, err)
+	}
+	epoch, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("parse creation time for %s: %w", dataset, err)
+	}
+	return time.Unix(epoch, 0), nil
+}
+
 // --- Parsing functions (exported for testing) ---
 
 func ParseSnapshotList(output string) ([]Snapshot, error) {

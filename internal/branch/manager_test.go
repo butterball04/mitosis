@@ -1,11 +1,13 @@
 package branch_test
 
 import (
+	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/butterball04/mitosis/internal/branch"
-	"github.com/butterball04/mitosis/internal/mysql"
+	"github.com/butterball04/mitosis/internal/connector"
 	"github.com/butterball04/mitosis/internal/zfs"
 )
 
@@ -16,6 +18,7 @@ type mockZFS struct {
 	branches       map[string]string // branchName -> mountpoint
 	branchDatasets []string
 	quotas         map[string]string
+	creationTimes  map[string]time.Time // branchName -> creation time
 }
 
 func newMockZFS() *mockZFS {
@@ -26,6 +29,7 @@ func newMockZFS() *mockZFS {
 		branches:       make(map[string]string),
 		branchDatasets: []string{},
 		quotas:         make(map[string]string),
+		creationTimes:  make(map[string]time.Time),
 	}
 }
 
@@ -75,53 +79,60 @@ func (m *mockZFS) ListBranchDatasets() ([]string, error) {
 	return m.branchDatasets, nil
 }
 
-type mockMySQL struct {
-	running map[string]bool
+func (m *mockZFS) GetDatasetCreationTime(branchName string) (time.Time, error) {
+	t, ok := m.creationTimes[branchName]
+	if !ok {
+		// Default: created 10 minutes ago (old enough to pass age guard)
+		return time.Now().Add(-10 * time.Minute), nil
+	}
+	return t, nil
 }
 
-func newMockMySQL() *mockMySQL {
-	return &mockMySQL{running: make(map[string]bool)}
+type mockRuntime struct {
+	running   map[string]bool
+	passwords map[string]string // branchName -> last password passed
 }
 
-func (m *mockMySQL) StartBranch(branchName string, dataDir string, port int) (*mysql.BranchInstance, error) {
-	m.running[branchName] = true
-	return &mysql.BranchInstance{
-		Name:        branchName,
-		ContainerID: "container-" + branchName,
-		Port:        port,
-		DataDir:     dataDir,
-		Status:      "running",
-	}, nil
+func newMockRuntime() *mockRuntime {
+	return &mockRuntime{
+		running:   make(map[string]bool),
+		passwords: make(map[string]string),
+	}
 }
 
-func (m *mockMySQL) StopBranch(branchName string) error {
+func (m *mockRuntime) CreateBranch(_ context.Context, req connector.CreateBranchRequest) (*connector.BranchRuntimeInstance, error) {
+	m.running[req.BranchName] = true
+	m.passwords[req.BranchName] = req.Password
+	return &connector.BranchRuntimeInstance{ContainerID: "container-" + req.BranchName}, nil
+}
+
+func (m *mockRuntime) DeleteBranch(_ context.Context, branchName string) error {
 	delete(m.running, branchName)
 	return nil
 }
 
-func (m *mockMySQL) IsReady(branchName string) bool {
+func (m *mockRuntime) SuspendBranch(_ context.Context, branchName string) error {
+	delete(m.running, branchName)
+	return nil
+}
+
+func (m *mockRuntime) ResumeBranch(_ context.Context, req connector.CreateBranchRequest) (*connector.BranchRuntimeInstance, error) {
+	m.running[req.BranchName] = true
+	m.passwords[req.BranchName] = req.Password
+	return &connector.BranchRuntimeInstance{ContainerID: "container-" + req.BranchName}, nil
+}
+
+func (m *mockRuntime) IsBranchReady(_ context.Context, branchName string) bool {
 	return m.running[branchName]
 }
 
-func (m *mockMySQL) GetActiveConnections(branchName string, port int) (int, error) {
+func (m *mockRuntime) GetActiveConnections(_ context.Context, branchName string, port int) (int, error) {
 	return 0, nil
-}
-
-func (m *mockMySQL) ListContainers(prefix string) ([]mysql.ContainerInfo, error) {
-	var containers []mysql.ContainerInfo
-	for name, running := range m.running {
-		containers = append(containers, mysql.ContainerInfo{
-			Name:        name,
-			ContainerID: "container-" + name,
-			Running:     running,
-		})
-	}
-	return containers, nil
 }
 
 // --- Helper ---
 
-func newTestManager(z zfs.Manager, m mysql.Engine) *branch.Manager {
+func newTestManager(z zfs.Manager, m connector.BranchRuntime) *branch.Manager {
 	return branch.NewManager(z, m, branch.ManagerConfig{
 		PortRangeStart:  4001,
 		PortRangeEnd:    4010,
@@ -136,7 +147,7 @@ func newTestManager(z zfs.Manager, m mysql.Engine) *branch.Manager {
 
 func TestCreateBranch(t *testing.T) {
 	z := newMockZFS()
-	m := newMockMySQL()
+	m := newMockRuntime()
 	mgr := newTestManager(z, m)
 
 	b, err := mgr.Create("feat-1", "")
@@ -163,7 +174,7 @@ func TestCreateBranch(t *testing.T) {
 
 func TestCreateBranchRejectsInvalidName(t *testing.T) {
 	z := newMockZFS()
-	m := newMockMySQL()
+	m := newMockRuntime()
 	mgr := newTestManager(z, m)
 
 	_, err := mgr.Create("invalid name!", "")
@@ -174,7 +185,7 @@ func TestCreateBranchRejectsInvalidName(t *testing.T) {
 
 func TestCreateBranchRejectsDuplicate(t *testing.T) {
 	z := newMockZFS()
-	m := newMockMySQL()
+	m := newMockRuntime()
 	mgr := newTestManager(z, m)
 
 	mgr.Create("feat-1", "")
@@ -186,7 +197,7 @@ func TestCreateBranchRejectsDuplicate(t *testing.T) {
 
 func TestCreateBranchEnforcesMaxLimit(t *testing.T) {
 	z := newMockZFS()
-	m := newMockMySQL()
+	m := newMockRuntime()
 	mgr := branch.NewManager(z, m, branch.ManagerConfig{
 		PortRangeStart:  4001,
 		PortRangeEnd:    4010,
@@ -205,7 +216,7 @@ func TestCreateBranchEnforcesMaxLimit(t *testing.T) {
 
 func TestDeleteBranch(t *testing.T) {
 	z := newMockZFS()
-	m := newMockMySQL()
+	m := newMockRuntime()
 	mgr := newTestManager(z, m)
 
 	mgr.Create("feat-1", "")
@@ -232,7 +243,7 @@ func TestDeleteBranch(t *testing.T) {
 
 func TestDeleteNonexistentBranch(t *testing.T) {
 	z := newMockZFS()
-	m := newMockMySQL()
+	m := newMockRuntime()
 	mgr := newTestManager(z, m)
 
 	err := mgr.Delete("nonexistent")
@@ -243,7 +254,7 @@ func TestDeleteNonexistentBranch(t *testing.T) {
 
 func TestSuspendAndResumeBranch(t *testing.T) {
 	z := newMockZFS()
-	m := newMockMySQL()
+	m := newMockRuntime()
 	mgr := newTestManager(z, m)
 
 	mgr.Create("feat-1", "")
@@ -277,7 +288,7 @@ func TestSuspendAndResumeBranch(t *testing.T) {
 
 func TestListBranches(t *testing.T) {
 	z := newMockZFS()
-	m := newMockMySQL()
+	m := newMockRuntime()
 	mgr := newTestManager(z, m)
 
 	mgr.Create("branch-a", "")
@@ -295,7 +306,7 @@ func TestListBranches(t *testing.T) {
 func TestCreateBranchFromSpecificSnapshot(t *testing.T) {
 	z := newMockZFS()
 	z.snapshots = append(z.snapshots, zfs.Snapshot{Name: "mitosis-pool/base@snap-specific"})
-	m := newMockMySQL()
+	m := newMockRuntime()
 	mgr := newTestManager(z, m)
 
 	b, err := mgr.Create("feat-1", "mitosis-pool/base@snap-specific")
@@ -304,5 +315,255 @@ func TestCreateBranchFromSpecificSnapshot(t *testing.T) {
 	}
 	if b.Snapshot != "mitosis-pool/base@snap-specific" {
 		t.Errorf("Snapshot = %q, want %q", b.Snapshot, "mitosis-pool/base@snap-specific")
+	}
+}
+
+func TestCreateBranchAppliesDefaultTTL(t *testing.T) {
+	z := newMockZFS()
+	m := newMockRuntime()
+	mgr := branch.NewManager(z, m, branch.ManagerConfig{
+		PortRangeStart:   4001,
+		PortRangeEnd:     4010,
+		MaxBranches:      10,
+		DefaultZFSQuota:  "10G",
+		AdvertiseAddress: "10.0.1.50",
+		DefaultTTL:       24 * time.Hour,
+	})
+
+	b, err := mgr.Create("feat-ttl", "", branch.CreateOptions{})
+	if err != nil {
+		t.Fatalf("Create() error: %v", err)
+	}
+
+	if b.ExpiresAt.IsZero() {
+		t.Fatal("ExpiresAt should be set when DefaultTTL is configured")
+	}
+
+	remaining := b.ExpiresAt.Sub(b.CreatedAt)
+	if remaining < 23*time.Hour || remaining > 25*time.Hour {
+		t.Errorf("branch TTL = %s, want approximately 24h", remaining)
+	}
+}
+
+func TestCreateBranchAppliesTTLOverride(t *testing.T) {
+	z := newMockZFS()
+	m := newMockRuntime()
+	mgr := branch.NewManager(z, m, branch.ManagerConfig{
+		PortRangeStart:   4001,
+		PortRangeEnd:     4010,
+		MaxBranches:      10,
+		DefaultZFSQuota:  "10G",
+		AdvertiseAddress: "10.0.1.50",
+		DefaultTTL:       24 * time.Hour,
+	})
+
+	override := time.Hour
+	b, err := mgr.Create("feat-short", "", branch.CreateOptions{TTL: &override})
+	if err != nil {
+		t.Fatalf("Create() error: %v", err)
+	}
+
+	remaining := b.ExpiresAt.Sub(b.CreatedAt)
+	if remaining < 59*time.Minute || remaining > 61*time.Minute {
+		t.Errorf("branch TTL = %s, want approximately 1h", remaining)
+	}
+}
+
+func TestCreateBranchTTLZeroExemptsFromDefault(t *testing.T) {
+	z := newMockZFS()
+	m := newMockRuntime()
+	mgr := branch.NewManager(z, m, branch.ManagerConfig{
+		PortRangeStart:   4001,
+		PortRangeEnd:     4010,
+		MaxBranches:      10,
+		DefaultZFSQuota:  "10G",
+		AdvertiseAddress: "10.0.1.50",
+		DefaultTTL:       24 * time.Hour,
+	})
+
+	exempt := time.Duration(0)
+	b, err := mgr.Create("feat-no-ttl", "", branch.CreateOptions{TTL: &exempt})
+	if err != nil {
+		t.Fatalf("Create() error: %v", err)
+	}
+
+	if !b.ExpiresAt.IsZero() {
+		t.Errorf("ExpiresAt = %v, want zero for explicit TTL exemption", b.ExpiresAt)
+	}
+}
+
+func TestCreateBranchEnforcesRequiredPrefix(t *testing.T) {
+	z := newMockZFS()
+	m := newMockRuntime()
+	mgr := branch.NewManager(z, m, branch.ManagerConfig{
+		PortRangeStart:   4001,
+		PortRangeEnd:     4010,
+		MaxBranches:      10,
+		DefaultZFSQuota:  "10G",
+		AdvertiseAddress: "10.0.1.50",
+		RequiredPrefix:   "dev-",
+	})
+
+	if _, err := mgr.Create("feature", ""); err == nil {
+		t.Fatal("Create() expected prefix enforcement error, got nil")
+	}
+
+	if _, err := mgr.Create("dev-feature", ""); err != nil {
+		t.Fatalf("Create() with required prefix should succeed: %v", err)
+	}
+}
+
+func TestRunPolicySweepDeletesExpiredBranch(t *testing.T) {
+	z := newMockZFS()
+	m := newMockRuntime()
+	mgr := branch.NewManager(z, m, branch.ManagerConfig{
+		PortRangeStart:   4001,
+		PortRangeEnd:     4010,
+		MaxBranches:      10,
+		DefaultZFSQuota:  "10G",
+		AdvertiseAddress: "10.0.1.50",
+		DefaultTTL:       time.Hour,
+	})
+
+	b, err := mgr.Create("dev-expired", "")
+	if err != nil {
+		t.Fatalf("Create() error: %v", err)
+	}
+
+	b.ExpiresAt = time.Now().Add(-time.Minute)
+
+	if err := mgr.RunPolicySweep(); err != nil {
+		t.Fatalf("RunPolicySweep() error: %v", err)
+	}
+
+	if _, err := mgr.Get("dev-expired"); err == nil {
+		t.Fatal("expired branch should be deleted by policy sweep")
+	}
+}
+
+// --- 4.3: Post-start login verification (password passthrough) ---
+
+func TestCreateBranchPassesPasswordToRuntime(t *testing.T) {
+	z := newMockZFS()
+	m := newMockRuntime()
+	mgr := newTestManager(z, m)
+
+	b, err := mgr.Create("feat-1", "")
+	if err != nil {
+		t.Fatalf("Create() error: %v", err)
+	}
+
+	// The password passed to the runtime should match the generated credentials
+	gotPassword := m.passwords["feat-1"]
+	if gotPassword == "" {
+		t.Fatal("runtime received empty password; expected generated credential")
+	}
+	if gotPassword != b.Credentials.Password {
+		t.Errorf("runtime password = %q, want %q (from branch credentials)", gotPassword, b.Credentials.Password)
+	}
+}
+
+func TestResumePassesPasswordToRuntime(t *testing.T) {
+	z := newMockZFS()
+	m := newMockRuntime()
+	mgr := newTestManager(z, m)
+
+	b, err := mgr.Create("feat-1", "")
+	if err != nil {
+		t.Fatalf("Create() error: %v", err)
+	}
+	originalPassword := b.Credentials.Password
+
+	mgr.Suspend("feat-1")
+
+	err = mgr.Resume("feat-1")
+	if err != nil {
+		t.Fatalf("Resume() error: %v", err)
+	}
+
+	// The password passed on Resume should match the original credentials
+	gotPassword := m.passwords["feat-1"]
+	if gotPassword != originalPassword {
+		t.Errorf("resume runtime password = %q, want %q", gotPassword, originalPassword)
+	}
+}
+
+// --- 4.4: credentials_pending migration path ---
+
+func TestResumeWithCredentialsPendingGeneratesCredentials(t *testing.T) {
+	z := newMockZFS()
+	m := newMockRuntime()
+	mgr := newTestManager(z, m)
+
+	// Create a branch normally
+	b, err := mgr.Create("legacy-branch", "")
+	if err != nil {
+		t.Fatalf("Create() error: %v", err)
+	}
+
+	// Simulate a v0 branch: clear credentials and set credentials_pending
+	mgr.SetCredentials("legacy-branch", branch.BranchCredentials{})
+	b, _ = mgr.Get("legacy-branch")
+	// SetCredentials clears CredentialsPending, so we need a way to set it.
+	// We'll use the exported MarkCredentialsPending method.
+	mgr.MarkCredentialsPending("legacy-branch")
+
+	b, _ = mgr.Get("legacy-branch")
+	if !b.CredentialsPending {
+		t.Fatal("expected CredentialsPending=true after MarkCredentialsPending")
+	}
+	if b.Credentials.Password != "" {
+		t.Fatal("expected empty password after clearing credentials")
+	}
+
+	// Suspend and Resume
+	mgr.Suspend("legacy-branch")
+	err = mgr.Resume("legacy-branch")
+	if err != nil {
+		t.Fatalf("Resume() error: %v", err)
+	}
+
+	b, _ = mgr.Get("legacy-branch")
+	if b.CredentialsPending {
+		t.Error("CredentialsPending should be false after Resume with migration")
+	}
+	if b.Credentials.Password == "" {
+		t.Error("Password should be generated after Resume with credentials_pending")
+	}
+	if b.Credentials.Username != "root" {
+		t.Errorf("Username = %q, want %q", b.Credentials.Username, "root")
+	}
+
+	// Verify the generated password was passed to the runtime
+	gotPassword := m.passwords["legacy-branch"]
+	if gotPassword != b.Credentials.Password {
+		t.Errorf("runtime password = %q, want %q", gotPassword, b.Credentials.Password)
+	}
+}
+
+func TestResumeWithoutCredentialsPendingUsesExistingCredentials(t *testing.T) {
+	z := newMockZFS()
+	m := newMockRuntime()
+	mgr := newTestManager(z, m)
+
+	b, err := mgr.Create("feat-1", "")
+	if err != nil {
+		t.Fatalf("Create() error: %v", err)
+	}
+	originalPassword := b.Credentials.Password
+
+	if b.CredentialsPending {
+		t.Fatal("CredentialsPending should be false for newly created branch")
+	}
+
+	mgr.Suspend("feat-1")
+	err = mgr.Resume("feat-1")
+	if err != nil {
+		t.Fatalf("Resume() error: %v", err)
+	}
+
+	b, _ = mgr.Get("feat-1")
+	if b.Credentials.Password != originalPassword {
+		t.Errorf("Password changed after Resume; got %q, want %q", b.Credentials.Password, originalPassword)
 	}
 }

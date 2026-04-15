@@ -2,10 +2,13 @@ package client
 
 import (
 	"bytes"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 )
 
 type Client struct {
@@ -14,30 +17,100 @@ type Client struct {
 	http    *http.Client
 }
 
-type BranchInfo struct {
-	Name             string  `json:"name"`
-	Host             string  `json:"host"`
-	Port             float64 `json:"port"`
-	User             string  `json:"user"`
-	Status           string  `json:"status"`
-	ConnectionString string  `json:"connection_string"`
-	Snapshot         string  `json:"snapshot"`
-	DiskUsageBytes   float64 `json:"disk_usage_bytes"`
-	CreatedAt        string  `json:"created_at"`
+type APIError struct {
+	Code    string
+	Message string
+	Status  int
+	Hint    string
 }
 
-func New(baseURL, token string) *Client {
-	return &Client{
+func (e *APIError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Message
+}
+
+type BranchInfo struct {
+	Name                string  `json:"name"`
+	Host                string  `json:"host"`
+	Port                float64 `json:"port"`
+	User                string  `json:"user"`
+	Status              string  `json:"status"`
+	ConnectionString    string  `json:"connection_string"`
+	Snapshot            string  `json:"snapshot"`
+	DiskUsageBytes      float64 `json:"disk_usage_bytes"`
+	CreatedAt           string  `json:"created_at"`
+	ExpiresAt           string  `json:"expires_at,omitempty"`
+	TTLRemainingSeconds int64   `json:"ttl_remaining_seconds,omitempty"`
+}
+
+// ClientOption configures optional behavior on the Client.
+type ClientOption func(*Client)
+
+// WithCACert loads a PEM-encoded CA certificate file and adds it to the
+// client's TLS root certificate pool for server verification.
+func WithCACert(caCertFile string) ClientOption {
+	return func(c *Client) {
+		caCert, err := os.ReadFile(caCertFile)
+		if err != nil {
+			return // silently skip if file can't be read; will fail on connect
+		}
+
+		pool := x509.NewCertPool()
+		pool.AppendCertsFromPEM(caCert)
+
+		transport := c.ensureTLSTransport()
+		transport.TLSClientConfig.RootCAs = pool
+	}
+}
+
+// WithInsecureSkipVerify disables TLS certificate verification.
+// This is intended for local development only.
+func WithInsecureSkipVerify() ClientOption {
+	return func(c *Client) {
+		transport := c.ensureTLSTransport()
+		transport.TLSClientConfig.InsecureSkipVerify = true
+	}
+}
+
+// ensureTLSTransport ensures the client's HTTP transport has a TLS config
+// initialized and returns it for further configuration.
+func (c *Client) ensureTLSTransport() *http.Transport {
+	transport, ok := c.http.Transport.(*http.Transport)
+	if !ok || transport == nil {
+		transport = &http.Transport{
+			TLSClientConfig: &tls.Config{},
+		}
+		c.http.Transport = transport
+	}
+	if transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = &tls.Config{}
+	}
+	return transport
+}
+
+// New creates a Client targeting the given baseURL with bearer token auth.
+// Optional ClientOption values can configure TLS behavior.
+func New(baseURL, token string, opts ...ClientOption) *Client {
+	c := &Client{
 		baseURL: baseURL,
 		token:   token,
 		http:    &http.Client{},
 	}
+	for _, opt := range opts {
+		opt(c)
+	}
+	return c
 }
 
-func (c *Client) CreateBranch(name, fromSnapshot string) (*BranchInfo, error) {
+func (c *Client) CreateBranch(name, fromSnapshot string, ttl ...string) (*BranchInfo, error) {
 	body := map[string]string{"name": name}
 	if fromSnapshot != "" {
 		body["from_snapshot"] = fromSnapshot
+	}
+	if len(ttl) > 0 && ttl[0] != "" {
+		body["ttl"] = ttl[0]
 	}
 	var result BranchInfo
 	if err := c.post("/api/v1/branches", body, &result); err != nil {
@@ -78,9 +151,88 @@ func (c *Client) ResumeBranch(name string) (*BranchInfo, error) {
 	return &result, nil
 }
 
+// ConnectInfo holds the connection details returned by the connect endpoint.
+type ConnectInfo struct {
+	Name             string  `json:"name"`
+	Host             string  `json:"host"`
+	Port             float64 `json:"port"`
+	Username         string  `json:"username"`
+	Password         string  `json:"password"`
+	ConnectionString string  `json:"connection_string"`
+}
+
+// ConnectBranch calls the connect endpoint to retrieve full connection credentials.
+func (c *Client) ConnectBranch(name string) (*ConnectInfo, error) {
+	var result ConnectInfo
+	if err := c.post("/api/v1/branches/"+name+"/connect", nil, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
 func (c *Client) GetStatus() (map[string]any, error) {
 	var result map[string]any
 	if err := c.get("/api/v1/status", &result); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// --- Sync client methods ---
+
+// SyncInit triggers a sync init. If force is true, a re-sync from scratch is performed.
+// If background is true, the server should start the sync asynchronously.
+func (c *Client) SyncInit(force bool, background bool) error {
+	body := map[string]bool{"force": force, "background": background}
+	return c.post("/api/v1/sync/init", body, nil)
+}
+
+// SyncStatusResponse holds the current sync state.
+type SyncStatusResponse struct {
+	Phase                     string  `json:"phase"`
+	ErrorClass                string  `json:"error_class,omitempty"`
+	ErrorDetail               string  `json:"error_detail,omitempty"`
+	StartedAt                 string  `json:"started_at,omitempty"`
+	CompletedAt               string  `json:"completed_at,omitempty"`
+	TablesTotal               int     `json:"tables_total,omitempty"`
+	TablesCompleted           int     `json:"tables_completed,omitempty"`
+	BytesTotal                int64   `json:"bytes_total,omitempty"`
+	BytesTransferred          int64   `json:"bytes_transferred,omitempty"`
+	ThroughputBytesPerSec     float64 `json:"throughput_bytes_per_sec,omitempty"`
+	EstimatedRemainingSeconds int64   `json:"estimated_remaining_seconds,omitempty"`
+	LastSnapshotName          string  `json:"last_snapshot_name,omitempty"`
+}
+
+// SyncStatus returns the current sync state.
+func (c *Client) SyncStatus() (*SyncStatusResponse, error) {
+	var result SyncStatusResponse
+	if err := c.get("/api/v1/sync/status", &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+// SyncSnapshot triggers a snapshot of the base dataset.
+func (c *Client) SyncSnapshot() error {
+	return c.post("/api/v1/sync/snapshot", nil, nil)
+}
+
+// SyncRepair attempts to reconnect MySQL replication.
+func (c *Client) SyncRepair() error {
+	return c.post("/api/v1/sync/repair", nil, nil)
+}
+
+// SnapshotInfo holds information about a ZFS snapshot.
+type SnapshotInfo struct {
+	Name      string `json:"name"`
+	CreatedAt string `json:"created_at"`
+	UsedBytes uint64 `json:"used_bytes"`
+}
+
+// ListSnapshots returns the list of available ZFS snapshots.
+func (c *Client) ListSnapshots() ([]SnapshotInfo, error) {
+	var result []SnapshotInfo
+	if err := c.get("/api/v1/snapshots", &result); err != nil {
 		return nil, err
 	}
 	return result, nil
@@ -117,10 +269,32 @@ func (c *Client) do(method, path string, reqBody any) ([]byte, error) {
 	}
 
 	if resp.StatusCode >= 400 {
-		var errResp map[string]string
-		if json.Unmarshal(respBody, &errResp) == nil {
-			if msg, ok := errResp["error"]; ok {
-				return nil, fmt.Errorf("%s", msg)
+		// Try structured error format first: {"error": {"code": "...", "message": "...", "status": N}, "hint": "..."}
+		var structuredErr struct {
+			Error struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+				Status  int    `json:"status"`
+			} `json:"error"`
+			Hint string `json:"hint"`
+		}
+		if json.Unmarshal(respBody, &structuredErr) == nil && structuredErr.Error.Message != "" {
+			return nil, &APIError{
+				Code:    structuredErr.Error.Code,
+				Message: structuredErr.Error.Message,
+				Status:  structuredErr.Error.Status,
+				Hint:    structuredErr.Hint,
+			}
+		}
+		// Fall back to legacy format: {"error": "msg", "hint": "..."}
+		var legacyErr map[string]string
+		if json.Unmarshal(respBody, &legacyErr) == nil {
+			if msg, ok := legacyErr["error"]; ok {
+				return nil, &APIError{
+					Message: msg,
+					Status:  resp.StatusCode,
+					Hint:    legacyErr["hint"],
+				}
 			}
 		}
 		return nil, fmt.Errorf("API error: %s", resp.Status)
