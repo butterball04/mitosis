@@ -13,6 +13,8 @@ import (
 	"github.com/butterball04/mitosis/internal/api"
 	"github.com/butterball04/mitosis/internal/branch"
 	"github.com/butterball04/mitosis/internal/connector"
+	"github.com/butterball04/mitosis/internal/diff"
+	"github.com/butterball04/mitosis/internal/verify"
 	"github.com/butterball04/mitosis/internal/zfs"
 )
 
@@ -125,6 +127,40 @@ func (m *mockSyncHandler) Status() branch.SyncState {
 	return m.state
 }
 
+type fakeDiffEngine struct {
+	schemaChanges []diff.TableDiff
+	rowDeltas     []diff.TableRowDelta
+	schemaErr     error
+	rowErr        error
+	branchAddr    string
+	baseAddr      string
+	rowCalls      int
+}
+
+func (f *fakeDiffEngine) SchemaDiff(_ context.Context, branchAddr, baseAddr string) ([]diff.TableDiff, error) {
+	f.branchAddr = branchAddr
+	f.baseAddr = baseAddr
+	return f.schemaChanges, f.schemaErr
+}
+
+func (f *fakeDiffEngine) RowDeltas(_ context.Context, branchAddr, baseAddr string) ([]diff.TableRowDelta, error) {
+	f.branchAddr = branchAddr
+	f.baseAddr = baseAddr
+	f.rowCalls++
+	return f.rowDeltas, f.rowErr
+}
+
+type fakeVerifyRunner struct {
+	req    verify.MigrationRequest
+	result *verify.MigrationResult
+	err    error
+}
+
+func (f *fakeVerifyRunner) RunMigration(_ context.Context, req verify.MigrationRequest) (*verify.MigrationResult, error) {
+	f.req = req
+	return f.result, f.err
+}
+
 // --- Helpers ---
 
 func newTestServer(t *testing.T) *httptest.Server {
@@ -133,7 +169,7 @@ func newTestServer(t *testing.T) *httptest.Server {
 	return ts
 }
 
-func newTestServerWithManager(t *testing.T) (*httptest.Server, *branch.Manager) {
+func newTestServerWithManager(t *testing.T, opts ...api.RouterOption) (*httptest.Server, *branch.Manager) {
 	t.Helper()
 	z := newMockZFS()
 	m := newMockRuntime()
@@ -144,7 +180,7 @@ func newTestServerWithManager(t *testing.T) (*httptest.Server, *branch.Manager) 
 		DefaultZFSQuota:  "10G",
 		AdvertiseAddress: "10.0.1.50",
 	})
-	handler := api.NewRouter(mgr, "test-token")
+	handler := api.NewRouter(mgr, "test-token", opts...)
 	return httptest.NewServer(handler), mgr
 }
 
@@ -215,6 +251,12 @@ func TestCreateBranchEndpoint(t *testing.T) {
 	}
 	if result["port"] != float64(4001) {
 		t.Errorf("port = %v, want 4001", result["port"])
+	}
+	if result["dsn"] == nil || result["dsn"] == "" {
+		t.Error("create response should include dsn field")
+	}
+	if result["snapshot_age_seconds"] == nil {
+		t.Error("create response should include snapshot_age_seconds field")
 	}
 	// Create response includes credentials (username, password, connection_string with password)
 	if result["username"] != "root" {
@@ -346,7 +388,11 @@ func TestSuspendAndResumeEndpoints(t *testing.T) {
 // --- Connect endpoint tests ---
 
 func TestConnectEndpointReturnsCredentials(t *testing.T) {
-	ts, mgr := newTestServerWithManager(t)
+	ts, mgr := newTestServerWithManager(t, api.WithProxyStatus(api.ProxyStatus{
+		Enabled:     true,
+		Listen:      "0.0.0.0:3306",
+		RoutingMode: "user",
+	}))
 	defer ts.Close()
 
 	// Create a branch
@@ -374,18 +420,21 @@ func TestConnectEndpointReturnsCredentials(t *testing.T) {
 	if result["host"] != "10.0.1.50" {
 		t.Errorf("host = %v, want 10.0.1.50", result["host"])
 	}
-	if result["port"] != float64(4001) {
-		t.Errorf("port = %v, want 4001", result["port"])
+	if result["port"] != float64(3306) {
+		t.Errorf("port = %v, want 3306", result["port"])
 	}
-	if result["username"] != "br_feat_1" {
-		t.Errorf("username = %v, want br_feat_1", result["username"])
+	if result["username"] != "br_feat_1__feat-1" {
+		t.Errorf("username = %v, want br_feat_1__feat-1", result["username"])
 	}
 	if result["password"] != "s3cret-pass" {
 		t.Errorf("password = %v, want s3cret-pass", result["password"])
 	}
-	wantConn := "mysql://br_feat_1:s3cret-pass@10.0.1.50:4001"
+	wantConn := "mysql://br_feat_1__feat-1:s3cret-pass@10.0.1.50:3306"
 	if result["connection_string"] != wantConn {
 		t.Errorf("connection_string = %v, want %v", result["connection_string"], wantConn)
+	}
+	if result["dsn"] != wantConn {
+		t.Errorf("dsn = %v, want %v", result["dsn"], wantConn)
 	}
 }
 
@@ -411,7 +460,7 @@ func TestConnectEndpoint404ForNonexistent(t *testing.T) {
 	}
 }
 
-func TestConnectEndpointErrorForSuspended(t *testing.T) {
+func TestConnectEndpointAutoResumesSuspendedBranch(t *testing.T) {
 	ts := newTestServer(t)
 	defer ts.Close()
 
@@ -422,25 +471,35 @@ func TestConnectEndpointErrorForSuspended(t *testing.T) {
 	resp := doRequest(t, "POST", ts.URL+"/api/v1/branches/feat-1/connect", "", "test-token")
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusConflict {
-		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusConflict)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
 	}
 
 	var result map[string]any
 	json.NewDecoder(resp.Body).Decode(&result)
-	errObj, ok := result["error"].(map[string]any)
-	if !ok {
-		t.Fatal("expected structured error object in response")
+	if resumed, _ := result["resumed"].(bool); !resumed {
+		t.Fatalf("resumed = %v, want true", result["resumed"])
 	}
-	if errObj["code"] != "branch_suspended" {
-		t.Errorf("error.code = %v, want branch_suspended", errObj["code"])
+	if result["connection_string"] == nil || result["connection_string"] == "" {
+		t.Fatal("expected connection_string in resumed connect response")
 	}
-	if result["hint"] == nil || result["hint"] == "" {
-		t.Error("expected hint in response for suspended branch")
+}
+
+func TestDeleteEndpointIsIdempotentForNonexistentBranch(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+
+	resp := doRequest(t, "DELETE", ts.URL+"/api/v1/branches/no-such-branch", "", "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
 	}
-	hint, _ := result["hint"].(string)
-	if !strings.Contains(hint, "resume") {
-		t.Errorf("hint = %v, want it to mention 'resume'", hint)
+
+	var result map[string]any
+	json.NewDecoder(resp.Body).Decode(&result)
+	if deleted, _ := result["deleted"].(bool); deleted {
+		t.Fatalf("deleted = %v, want false", result["deleted"])
 	}
 }
 
@@ -858,6 +917,42 @@ func TestStatusEndpointWithoutSyncHandler(t *testing.T) {
 	}
 }
 
+func TestStatusEndpointIncludesProxyStatus(t *testing.T) {
+	ts, _ := newTestServerWithManager(t, api.WithProxyStatus(api.ProxyStatus{
+		Enabled:     true,
+		Listen:      "0.0.0.0:3306",
+		RoutingMode: "user",
+		ActiveConnections: func() int64 {
+			return 3
+		},
+	}))
+	defer ts.Close()
+
+	resp := doRequest(t, "GET", ts.URL+"/api/v1/status", "", "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+
+	var result map[string]any
+	json.NewDecoder(resp.Body).Decode(&result)
+
+	proxyObj, ok := result["proxy"].(map[string]any)
+	if !ok {
+		t.Fatalf("proxy = %#v, want object", result["proxy"])
+	}
+	if proxyObj["listen"] != "0.0.0.0:3306" {
+		t.Errorf("proxy.listen = %v, want 0.0.0.0:3306", proxyObj["listen"])
+	}
+	if proxyObj["routing_mode"] != "user" {
+		t.Errorf("proxy.routing_mode = %v, want user", proxyObj["routing_mode"])
+	}
+	if proxyObj["active_connections"] != float64(3) {
+		t.Errorf("proxy.active_connections = %v, want 3", proxyObj["active_connections"])
+	}
+}
+
 func TestStatusEndpointIncludesPolicySettings(t *testing.T) {
 	z := newMockZFS()
 	m := newMockRuntime()
@@ -892,6 +987,118 @@ func TestStatusEndpointIncludesPolicySettings(t *testing.T) {
 	}
 	if result["idle_timeout_minutes"] != float64(60) {
 		t.Errorf("idle_timeout_minutes = %v, want 60", result["idle_timeout_minutes"])
+	}
+}
+
+func TestDiffEndpointReturnsStructuredDiffAndFiltersTables(t *testing.T) {
+	engine := &fakeDiffEngine{
+		schemaChanges: []diff.TableDiff{
+			{
+				Table: "app.users",
+				Changes: []diff.SchemaChange{
+					{Type: "add_column", Column: "email_verified", Definition: "tinyint(1) DEFAULT 0"},
+				},
+			},
+			{
+				Table: "app.orders",
+				Changes: []diff.SchemaChange{
+					{Type: "add_index", Index: "idx_status", Definition: "KEY `idx_status` (`status`)"},
+				},
+			},
+		},
+		rowDeltas: []diff.TableRowDelta{
+			{Table: "app.users", Inserts: 5},
+			{Table: "app.orders", Deletes: 2},
+		},
+	}
+
+	ts, mgr := newTestServerWithManager(t, api.WithDiffConfig(api.DiffConfig{
+		Engine:                  engine,
+		BaseAddr:                "127.0.0.1:3307",
+		SnapshotIntervalMinutes: 30,
+	}))
+	defer ts.Close()
+
+	if _, err := mgr.Create("feat-diff", "mitosis-pool/base@snap-20260406-140000"); err != nil {
+		t.Fatalf("Create() error: %v", err)
+	}
+
+	resp := doRequest(t, "GET", ts.URL+"/api/v1/branches/feat-diff/diff?tables=users&schema_only=true", "", "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+
+	var result diff.Result
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		t.Fatalf("decode diff response: %v", err)
+	}
+
+	if len(result.SchemaChanges) != 1 || result.SchemaChanges[0].Table != "app.users" {
+		t.Fatalf("schema_changes = %#v, want only app.users", result.SchemaChanges)
+	}
+	if len(result.RowDeltas) != 0 {
+		t.Fatalf("row_deltas = %#v, want empty when schema_only=true", result.RowDeltas)
+	}
+	if result.SnapshotAgeSeconds <= 0 {
+		t.Fatalf("snapshot_age_seconds = %d, want > 0", result.SnapshotAgeSeconds)
+	}
+	if engine.rowCalls != 0 {
+		t.Fatalf("rowCalls = %d, want 0 when schema_only=true", engine.rowCalls)
+	}
+	if engine.baseAddr != "127.0.0.1:3307" {
+		t.Fatalf("baseAddr = %q, want 127.0.0.1:3307", engine.baseAddr)
+	}
+	if !strings.HasPrefix(engine.branchAddr, "mysql://root:") {
+		t.Fatalf("branchAddr = %q, want mysql DSN", engine.branchAddr)
+	}
+}
+
+func TestVerifyMigrationEndpointPassesThroughRunnerRequest(t *testing.T) {
+	runner := &fakeVerifyRunner{
+		result: &verify.MigrationResult{
+			Result:      "pass",
+			File:        "001_add_email_verified.sql",
+			DurationMS:  300,
+			Statements:  1,
+			RiskSummary: verify.RiskSafe,
+			Risks: []verify.RiskAssessment{
+				{Statement: "ALTER TABLE users ADD COLUMN email_verified BOOLEAN DEFAULT false", Risk: verify.RiskSafe, Reason: "instant DDL on MySQL 8.0+"},
+			},
+			Caveat: verify.PerformanceCaveat,
+		},
+	}
+
+	ts, _ := newTestServerWithManager(t, api.WithVerifyRunner(runner))
+	defer ts.Close()
+
+	body := `{"sql":"ALTER TABLE users ADD COLUMN email_verified BOOLEAN DEFAULT false;","tool":"raw","keep":true,"file":"001_add_email_verified.sql"}`
+	resp := doRequest(t, "POST", ts.URL+"/api/v1/verify/migration", body, "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	if runner.req.SQL != "ALTER TABLE users ADD COLUMN email_verified BOOLEAN DEFAULT false;" {
+		t.Fatalf("runner.req.SQL = %q", runner.req.SQL)
+	}
+	if runner.req.Tool != "raw" {
+		t.Fatalf("runner.req.Tool = %q, want raw", runner.req.Tool)
+	}
+	if !runner.req.Keep {
+		t.Fatal("runner.req.Keep = false, want true")
+	}
+	if runner.req.File != "001_add_email_verified.sql" {
+		t.Fatalf("runner.req.File = %q, want 001_add_email_verified.sql", runner.req.File)
+	}
+
+	var result map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		t.Fatalf("decode verify response: %v", err)
+	}
+	if result["result"] != "pass" {
+		t.Fatalf("result = %v, want pass", result["result"])
 	}
 }
 

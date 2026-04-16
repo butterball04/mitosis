@@ -17,9 +17,12 @@ import (
 	"github.com/butterball04/mitosis/internal/branch"
 	"github.com/butterball04/mitosis/internal/config"
 	mysqlconn "github.com/butterball04/mitosis/internal/connectors/mysql"
+	"github.com/butterball04/mitosis/internal/diff"
 	"github.com/butterball04/mitosis/internal/metrics"
 	"github.com/butterball04/mitosis/internal/mysql"
+	"github.com/butterball04/mitosis/internal/proxy"
 	mitls "github.com/butterball04/mitosis/internal/tls"
+	"github.com/butterball04/mitosis/internal/verify"
 	"github.com/butterball04/mitosis/internal/zfs"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/rs/zerolog"
@@ -88,6 +91,11 @@ func runDaemon() error {
 		snapIntervalMin    int
 		metricsEnabled     bool
 		metricsListen      string
+		proxyEnabled       bool
+		proxyListen        string
+		proxyRoutingMode   string
+		proxyResumeTimeout time.Duration
+		proxyMaxConns      int
 	)
 
 	serverCfg, warnings, srvErr := config.LoadServerConfigCompat(path)
@@ -131,6 +139,17 @@ func runDaemon() error {
 		snapIntervalMin = serverCfg.Sync.SnapshotIntervalMinutes
 		metricsEnabled = serverCfg.Metrics.Enabled
 		metricsListen = serverCfg.Metrics.Listen
+		proxyEnabled = serverCfg.Proxy.Enabled
+		proxyListen = serverCfg.Proxy.Listen
+		proxyRoutingMode = serverCfg.Proxy.RoutingMode
+		if serverCfg.Proxy.ResumeTimeout != "" {
+			parsedResumeTimeout, err := time.ParseDuration(serverCfg.Proxy.ResumeTimeout)
+			if err != nil {
+				return fmt.Errorf("parse proxy.resume_timeout: %w", err)
+			}
+			proxyResumeTimeout = parsedResumeTimeout
+		}
+		proxyMaxConns = serverCfg.Proxy.MaxConns
 
 		log.Info().Str("config", path).Msg("v1 server config loaded")
 	} else {
@@ -269,6 +288,38 @@ func runDaemon() error {
 		}()
 	}
 
+	var tcpProxy *proxy.Proxy
+	if proxyEnabled {
+		tcpProxy = proxy.New(proxy.Config{
+			ListenAddr:     proxyListen,
+			ReadTimeout:    5 * time.Second,
+			ResumeTimeout:  proxyResumeTimeout,
+			MaxConnections: proxyMaxConns,
+			RoutingMode:    proxyRoutingMode,
+		}, proxy.NewManagerResolver(branchMgr))
+		routerOpts = append(routerOpts, api.WithProxyStatus(api.ProxyStatus{
+			Enabled:     true,
+			Listen:      proxyListen,
+			RoutingMode: proxyRoutingMode,
+			ActiveConnections: func() int64 {
+				if tcpProxy == nil {
+					return 0
+				}
+				return tcpProxy.ActiveConnections()
+			},
+		}))
+	}
+
+	diffEngine := diff.NewMySQLEngine(nil)
+	routerOpts = append(routerOpts, api.WithDiffConfig(api.DiffConfig{
+		Engine:                  diffEngine,
+		BaseAddr:                "127.0.0.1:3307",
+		SnapshotIntervalMinutes: snapIntervalMin,
+	}))
+	routerOpts = append(routerOpts, api.WithVerifyRunner(
+		verify.NewRunner(branchMgr, diffEngine, verify.WithBaseTarget("127.0.0.1:3307")),
+	))
+
 	// Start REST API
 	router := api.NewRouter(branchMgr, apiToken, routerOpts...)
 	server := &http.Server{
@@ -292,6 +343,18 @@ func runDaemon() error {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	if proxyEnabled {
+		go func() {
+			log.Info().
+				Str("listen", proxyListen).
+				Str("routing_mode", proxyRoutingMode).
+				Msg("TCP proxy listening")
+			if err := tcpProxy.ListenAndServe(ctx); err != nil && ctx.Err() == nil {
+				log.Error().Err(err).Msg("TCP proxy error")
+			}
+		}()
+	}
 
 	// Start idle monitor
 	go branchMgr.MonitorIdle(ctx)

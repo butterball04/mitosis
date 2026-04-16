@@ -1,5 +1,10 @@
 bin/
 dist/
+
+# Local `go build` outputs at repo root.
+/mitosis
+/mitosis-darwin*
+/mitosis-linux*
 infra/.terraform/
 infra/.terraform.lock.hcl
 infra/terraform.tfstate

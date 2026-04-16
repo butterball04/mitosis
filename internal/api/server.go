@@ -1,13 +1,17 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/butterball04/mitosis/internal/branch"
+	"github.com/butterball04/mitosis/internal/diff"
+	"github.com/butterball04/mitosis/internal/verify"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -32,14 +36,17 @@ func NewRouter(mgr *branch.Manager, token string, opts ...RouterOption) http.Han
 	r.Use(authMiddleware(token))
 
 	r.Route("/api/v1", func(r chi.Router) {
-		r.Post("/branches", createBranch(mgr))
+		r.Post("/branches", createBranch(mgr, cfg.proxy))
 		r.Get("/branches", listBranches(mgr))
 		r.Get("/branches/{name}", getBranch(mgr))
 		r.Delete("/branches/{name}", deleteBranch(mgr))
 		r.Post("/branches/{name}/suspend", suspendBranch(mgr))
 		r.Post("/branches/{name}/resume", resumeBranch(mgr))
-		r.Post("/branches/{name}/connect", connectBranch(mgr))
-		r.Get("/status", getStatus(mgr, cfg.sync))
+		r.Post("/branches/{name}/connect", connectBranch(mgr, cfg.proxy))
+		if cfg.diff.Engine != nil {
+			r.Get("/branches/{name}/diff", diffBranch(mgr, cfg.diff))
+		}
+		r.Get("/status", getStatus(mgr, cfg.sync, cfg.proxy, cfg.diff))
 
 		// Sync endpoints — only registered when a SyncHandler is provided.
 		if cfg.sync != nil {
@@ -50,6 +57,9 @@ func NewRouter(mgr *branch.Manager, token string, opts ...RouterOption) http.Han
 		}
 
 		r.Get("/snapshots", listSnapshots(mgr))
+		if cfg.verifyRunner != nil {
+			r.Post("/verify/migration", verifyMigration(cfg.verifyRunner))
+		}
 	})
 
 	return r
@@ -59,12 +69,50 @@ func NewRouter(mgr *branch.Manager, token string, opts ...RouterOption) http.Han
 type RouterOption func(*routerConfig)
 
 type routerConfig struct {
-	sync SyncHandler
+	sync         SyncHandler
+	proxy        ProxyStatus
+	diff         DiffConfig
+	verifyRunner VerifyMigrationRunner
 }
 
 // WithSyncHandler registers a SyncHandler for the sync API endpoints.
 func WithSyncHandler(sh SyncHandler) RouterOption {
 	return func(c *routerConfig) { c.sync = sh }
+}
+
+// ProxyStatus describes the API-visible proxy configuration and current state.
+type ProxyStatus struct {
+	Enabled           bool
+	Listen            string
+	RoutingMode       string
+	ActiveConnections func() int64
+}
+
+// WithProxyStatus registers proxy metadata for DSN rendering and status output.
+func WithProxyStatus(proxy ProxyStatus) RouterOption {
+	return func(c *routerConfig) { c.proxy = proxy }
+}
+
+// DiffConfig describes how API handlers should compute diffs.
+type DiffConfig struct {
+	Engine                  diff.Engine
+	BaseAddr                string
+	SnapshotIntervalMinutes int
+}
+
+// WithDiffConfig registers diff support for the API.
+func WithDiffConfig(cfg DiffConfig) RouterOption {
+	return func(c *routerConfig) { c.diff = cfg }
+}
+
+// VerifyMigrationRunner is implemented by verify.Runner.
+type VerifyMigrationRunner interface {
+	RunMigration(ctx context.Context, req verify.MigrationRequest) (*verify.MigrationResult, error)
+}
+
+// WithVerifyRunner registers migration verification support for the API.
+func WithVerifyRunner(runner VerifyMigrationRunner) RouterOption {
+	return func(c *routerConfig) { c.verifyRunner = runner }
 }
 
 func authMiddleware(token string) func(http.Handler) http.Handler {
@@ -111,7 +159,7 @@ type createRequest struct {
 	TTL          string `json:"ttl"`
 }
 
-func createBranch(mgr *branch.Manager) http.HandlerFunc {
+func createBranch(mgr *branch.Manager, proxy ProxyStatus) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req createRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -135,7 +183,7 @@ func createBranch(mgr *branch.Manager) http.HandlerFunc {
 			return
 		}
 
-		writeJSON(w, http.StatusCreated, branchResponseWithCredentials(b, mgr.AdvertiseAddress()))
+		writeJSON(w, http.StatusCreated, branchResponseWithCredentials(b, mgr.AdvertiseAddress(), proxy))
 	}
 }
 
@@ -149,7 +197,7 @@ func listBranches(mgr *branch.Manager) http.HandlerFunc {
 
 		resp := make([]map[string]any, len(list))
 		for i, b := range list {
-			resp[i] = branchResponse(b, mgr.AdvertiseAddress())
+			resp[i] = branchResponse(b, mgr.AdvertiseAddress(), ProxyStatus{})
 		}
 		writeJSON(w, http.StatusOK, resp)
 	}
@@ -163,18 +211,20 @@ func getBranch(mgr *branch.Manager) http.HandlerFunc {
 			writeErrorWithHint(w, http.StatusNotFound, "branch_not_found", err.Error(), "list branches first with GET /api/v1/branches")
 			return
 		}
-		writeJSON(w, http.StatusOK, branchResponse(b, mgr.AdvertiseAddress()))
+		writeJSON(w, http.StatusOK, branchResponse(b, mgr.AdvertiseAddress(), ProxyStatus{}))
 	}
 }
 
 func deleteBranch(mgr *branch.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		name := chi.URLParam(r, "name")
+		_, err := mgr.Get(name)
+		existed := err == nil
 		if err := mgr.Delete(name); err != nil {
-			writeErrorWithHint(w, http.StatusNotFound, "branch_not_found", err.Error(), "list branches first with GET /api/v1/branches")
+			writeErrorWithHint(w, http.StatusInternalServerError, "delete_failed", err.Error(), "inspect the daemon logs and retry the request")
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+		writeJSON(w, http.StatusOK, map[string]any{"deleted": existed, "name": name})
 	}
 }
 
@@ -186,7 +236,7 @@ func suspendBranch(mgr *branch.Manager) http.HandlerFunc {
 			return
 		}
 		b, _ := mgr.Get(name)
-		writeJSON(w, http.StatusOK, branchResponse(b, mgr.AdvertiseAddress()))
+		writeJSON(w, http.StatusOK, branchResponse(b, mgr.AdvertiseAddress(), ProxyStatus{}))
 	}
 }
 
@@ -198,11 +248,11 @@ func resumeBranch(mgr *branch.Manager) http.HandlerFunc {
 			return
 		}
 		b, _ := mgr.Get(name)
-		writeJSON(w, http.StatusOK, branchResponse(b, mgr.AdvertiseAddress()))
+		writeJSON(w, http.StatusOK, branchResponse(b, mgr.AdvertiseAddress(), ProxyStatus{}))
 	}
 }
 
-func connectBranch(mgr *branch.Manager) http.HandlerFunc {
+func connectBranch(mgr *branch.Manager, proxy ProxyStatus) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		name := chi.URLParam(r, "name")
 		b, err := mgr.Get(name)
@@ -210,28 +260,134 @@ func connectBranch(mgr *branch.Manager) http.HandlerFunc {
 			writeErrorWithHint(w, http.StatusNotFound, "branch_not_found", err.Error(), "list branches first with GET /api/v1/branches")
 			return
 		}
+		resumed := false
 		if b.DesiredStatus == "suspended" {
-			writeErrorWithHint(w, http.StatusConflict, "branch_suspended", fmt.Sprintf("branch %q is suspended", name), "resume the branch first with POST /api/v1/branches/"+name+"/resume")
-			return
+			if err := mgr.Resume(name); err != nil {
+				writeErrorWithHint(w, http.StatusInternalServerError, "resume_failed", err.Error(), "retry the request or inspect the daemon logs")
+				return
+			}
+			if err := waitForBranchReady(r.Context(), mgr, name, 30*time.Second); err != nil {
+				writeErrorWithHint(w, http.StatusGatewayTimeout, "resume_timeout", err.Error(), "retry the request once the branch is ready")
+				return
+			}
+			resumed = true
+			b, err = mgr.Get(name)
+			if err != nil {
+				writeErrorWithHint(w, http.StatusNotFound, "branch_not_found", err.Error(), "list branches first with GET /api/v1/branches")
+				return
+			}
 		}
-		host := mgr.AdvertiseAddress()
-		if host == "" {
-			host = b.Host
-		}
+
 		creds := b.Credentials
 		username := creds.Username
 		if username == "" {
 			username = b.User
 		}
 		password := creds.Password
+		connectHost, connectPort, routedUsername := branchConnectEndpoint(b, mgr.AdvertiseAddress(), proxy, username)
+		dsn := fmt.Sprintf("mysql://%s:%s@%s:%d", routedUsername, password, connectHost, connectPort)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"name":              b.Name,
-			"host":              host,
-			"port":              b.Port,
-			"username":          username,
+			"host":              connectHost,
+			"port":              connectPort,
+			"username":          routedUsername,
 			"password":          password,
-			"connection_string": fmt.Sprintf("mysql://%s:%s@%s:%d", username, password, host, b.Port),
+			"dsn":               dsn,
+			"connection_string": dsn,
+			"resumed":           resumed,
 		})
+	}
+}
+
+func diffBranch(mgr *branch.Manager, cfg DiffConfig) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		name := chi.URLParam(r, "name")
+		b, err := mgr.Get(name)
+		if err != nil {
+			writeErrorWithHint(w, http.StatusNotFound, "branch_not_found", err.Error(), "list branches first with GET /api/v1/branches")
+			return
+		}
+
+		branchTarget := localBranchTarget(b)
+		baseTarget := cfg.BaseAddr
+		if baseTarget == "" {
+			baseTarget = "127.0.0.1:3307"
+		}
+
+		schemaChanges, err := cfg.Engine.SchemaDiff(r.Context(), branchTarget, baseTarget)
+		if err != nil {
+			writeErrorWithHint(w, http.StatusInternalServerError, "diff_failed", err.Error(), "inspect the daemon logs and retry the diff")
+			return
+		}
+
+		rowDeltas := []diff.TableRowDelta{}
+		if !truthyQueryParam(r, "schema_only") {
+			rowDeltas, err = cfg.Engine.RowDeltas(r.Context(), branchTarget, baseTarget)
+			if err != nil {
+				writeErrorWithHint(w, http.StatusInternalServerError, "diff_failed", err.Error(), "inspect the daemon logs and retry the diff")
+				return
+			}
+		}
+
+		tablesFilter := parseTablesFilter(r.URL.Query().Get("tables"))
+		if len(tablesFilter) > 0 {
+			schemaChanges = filterSchemaChanges(schemaChanges, tablesFilter)
+			rowDeltas = filterRowDeltas(rowDeltas, tablesFilter)
+		}
+
+		writeJSON(w, http.StatusOK, diff.Result{
+			Branch:             b.Name,
+			BaseSnapshot:       b.Snapshot,
+			SnapshotAgeSeconds: branchSnapshotAgeSeconds(b.Snapshot, time.Now()),
+			SchemaChanges:      schemaChanges,
+			RowDeltas:          rowDeltas,
+		})
+	}
+}
+
+func verifyMigration(runner VerifyMigrationRunner) http.HandlerFunc {
+	type request struct {
+		SQL  string `json:"sql"`
+		Tool string `json:"tool"`
+		Keep bool   `json:"keep"`
+		File string `json:"file,omitempty"`
+		TTL  string `json:"ttl,omitempty"`
+	}
+
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req request
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErrorWithHint(w, http.StatusBadRequest, "invalid_request", "invalid request body", "send a JSON object with sql, tool, and keep fields")
+			return
+		}
+		if strings.TrimSpace(req.SQL) == "" {
+			writeErrorWithHint(w, http.StatusBadRequest, "invalid_request", "sql is required", "provide the migration SQL in the request body")
+			return
+		}
+
+		var ttl time.Duration
+		if strings.TrimSpace(req.TTL) != "" {
+			parsedTTL, err := time.ParseDuration(req.TTL)
+			if err != nil {
+				writeErrorWithHint(w, http.StatusBadRequest, "invalid_request", "invalid ttl duration", "use a duration like 5m or 30m")
+				return
+			}
+			ttl = parsedTTL
+		}
+
+		result, err := runner.RunMigration(r.Context(), verify.MigrationRequest{
+			SQL:  req.SQL,
+			Tool: req.Tool,
+			Keep: req.Keep,
+			TTL:  ttl,
+			File: req.File,
+		})
+		if err != nil {
+			writeErrorWithHint(w, http.StatusInternalServerError, "verify_failed", err.Error(), "inspect the daemon logs and retry the verification")
+			return
+		}
+
+		writeJSON(w, http.StatusOK, result)
 	}
 }
 
@@ -315,7 +471,7 @@ func listSnapshots(mgr *branch.Manager) http.HandlerFunc {
 
 // --- Status handler ---
 
-func getStatus(mgr *branch.Manager, sh SyncHandler) http.HandlerFunc {
+func getStatus(mgr *branch.Manager, sh SyncHandler, proxy ProxyStatus, diffCfg DiffConfig) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		list, _ := mgr.List()
 		active := 0
@@ -343,6 +499,9 @@ func getStatus(mgr *branch.Manager, sh SyncHandler) http.HandlerFunc {
 			"advertise_address":    mgr.AdvertiseAddress(),
 			"disk_usage_bytes":     totalBranchDiskUsage(list),
 		}
+		if diffCfg.SnapshotIntervalMinutes > 0 {
+			resp["snapshot_interval_minutes"] = diffCfg.SnapshotIntervalMinutes
+		}
 
 		if sh != nil {
 			state := sh.Status()
@@ -355,6 +514,27 @@ func getStatus(mgr *branch.Manager, sh SyncHandler) http.HandlerFunc {
 			resp["sync_phase"] = state.Phase
 			resp["sync_error_class"] = state.ErrorClass
 			resp["sync_error_detail"] = state.ErrorDetail
+			resp["last_snapshot_name"] = state.LastSnapshotName
+			resp["snapshot_age_seconds"] = branchSnapshotAgeSeconds(state.LastSnapshotName, time.Now())
+		}
+
+		if sh != nil {
+			state := sh.Status()
+			resp["last_snapshot_name"] = state.LastSnapshotName
+			resp["snapshot_age_seconds"] = branchSnapshotAgeSeconds(state.LastSnapshotName, time.Now())
+		}
+
+		if proxy.Enabled {
+			activeConnections := int64(0)
+			if proxy.ActiveConnections != nil {
+				activeConnections = proxy.ActiveConnections()
+			}
+			resp["proxy"] = map[string]any{
+				"enabled":            true,
+				"listen":             proxy.Listen,
+				"routing_mode":       proxy.RoutingMode,
+				"active_connections": activeConnections,
+			}
 		}
 
 		writeJSON(w, http.StatusOK, resp)
@@ -363,7 +543,7 @@ func getStatus(mgr *branch.Manager, sh SyncHandler) http.HandlerFunc {
 
 // --- Response helpers ---
 
-func branchResponse(b *branch.Branch, host string) map[string]any {
+func branchResponse(b *branch.Branch, host string, proxy ProxyStatus) map[string]any {
 	if host == "" {
 		host = b.Host
 	}
@@ -373,14 +553,17 @@ func branchResponse(b *branch.Branch, host string) map[string]any {
 		expiresAt = b.ExpiresAt.Format(time.RFC3339)
 		ttlRemainingSeconds = int64(time.Until(b.ExpiresAt).Seconds())
 	}
+	connectHost, connectPort, routedUsername := branchConnectEndpoint(b, host, proxy, b.User)
 	return map[string]any{
 		"name":                  b.Name,
 		"host":                  host,
 		"port":                  b.Port,
 		"user":                  b.User,
 		"status":                b.DesiredStatus,
-		"connection_string":     fmt.Sprintf("mysql://%s@%s:%d", b.User, host, b.Port),
+		"dsn":                   fmt.Sprintf("mysql://%s@%s:%d", routedUsername, connectHost, connectPort),
+		"connection_string":     fmt.Sprintf("mysql://%s@%s:%d", routedUsername, connectHost, connectPort),
 		"snapshot":              b.Snapshot,
+		"snapshot_age_seconds":  branchSnapshotAgeSeconds(b.Snapshot, time.Now()),
 		"data_dir":              b.DataDir,
 		"disk_usage_bytes":      b.DiskUsage,
 		"created_at":            b.CreatedAt,
@@ -389,8 +572,8 @@ func branchResponse(b *branch.Branch, host string) map[string]any {
 	}
 }
 
-func branchResponseWithCredentials(b *branch.Branch, host string) map[string]any {
-	resp := branchResponse(b, host)
+func branchResponseWithCredentials(b *branch.Branch, host string, proxy ProxyStatus) map[string]any {
+	resp := branchResponse(b, host, proxy)
 	if host == "" {
 		host = b.Host
 	}
@@ -400,10 +583,162 @@ func branchResponseWithCredentials(b *branch.Branch, host string) map[string]any
 		username = b.User
 	}
 	password := creds.Password
-	resp["username"] = username
+	connectHost, connectPort, routedUsername := branchConnectEndpoint(b, host, proxy, username)
+	resp["username"] = routedUsername
 	resp["password"] = password
-	resp["connection_string"] = fmt.Sprintf("mysql://%s:%s@%s:%d", username, password, host, b.Port)
+	resp["dsn"] = fmt.Sprintf("mysql://%s:%s@%s:%d", routedUsername, password, connectHost, connectPort)
+	resp["connection_string"] = fmt.Sprintf("mysql://%s:%s@%s:%d", routedUsername, password, connectHost, connectPort)
 	return resp
+}
+
+func branchConnectEndpoint(b *branch.Branch, advertiseHost string, proxy ProxyStatus, username string) (host string, port int, routedUsername string) {
+	if proxy.Enabled {
+		host, port = proxyEndpoint(proxy, advertiseHost)
+		if host != "" && port != 0 {
+			return host, port, fmt.Sprintf("%s__%s", username, b.Name)
+		}
+	}
+
+	if advertiseHost != "" {
+		host = advertiseHost
+	} else {
+		host = b.Host
+	}
+	return host, b.Port, username
+}
+
+func localBranchTarget(b *branch.Branch) string {
+	username := b.User
+	if b.Credentials.Username != "" {
+		username = b.Credentials.Username
+	}
+	return fmt.Sprintf("mysql://%s:%s@127.0.0.1:%d", username, b.Credentials.Password, b.Port)
+}
+
+func proxyEndpoint(proxy ProxyStatus, advertiseHost string) (host string, port int) {
+	_, portString, err := net.SplitHostPort(proxy.Listen)
+	if err != nil {
+		return "", 0
+	}
+	if advertiseHost != "" {
+		host = advertiseHost
+	} else {
+		listenHost, _, splitErr := net.SplitHostPort(proxy.Listen)
+		if splitErr != nil {
+			return "", 0
+		}
+		host = listenHost
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		return "", 0
+	}
+	parsedPort, err := net.LookupPort("tcp", portString)
+	if err != nil {
+		return "", 0
+	}
+	return host, parsedPort
+}
+
+func branchSnapshotAgeSeconds(snapshot string, now time.Time) int64 {
+	parsed, ok := parseSnapshotTime(snapshot)
+	if !ok {
+		return 0
+	}
+	return int64(now.Sub(parsed).Seconds())
+}
+
+func parseSnapshotTime(snapshot string) (time.Time, bool) {
+	if snapshot == "" {
+		return time.Time{}, false
+	}
+	if at := strings.LastIndex(snapshot, "@"); at >= 0 {
+		snapshot = snapshot[at+1:]
+	}
+	if !strings.HasPrefix(snapshot, "snap-") {
+		return time.Time{}, false
+	}
+	parsed, err := time.Parse("snap-20060102-150405", snapshot)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return parsed, true
+}
+
+func waitForBranchReady(ctx context.Context, mgr *branch.Manager, name string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	backoff := 25 * time.Millisecond
+
+	for {
+		if mgr.IsBranchReady(ctx, name) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("branch %q resume timed out", name)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+		}
+		if backoff < 500*time.Millisecond {
+			backoff *= 2
+		}
+	}
+}
+
+func truthyQueryParam(r *http.Request, key string) bool {
+	value := strings.ToLower(strings.TrimSpace(r.URL.Query().Get(key)))
+	return value == "1" || value == "true" || value == "yes"
+}
+
+func parseTablesFilter(raw string) map[string]bool {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	filter := map[string]bool{}
+	for _, part := range strings.Split(raw, ",") {
+		name := strings.TrimSpace(part)
+		if name != "" {
+			filter[name] = true
+		}
+	}
+	return filter
+}
+
+func filterSchemaChanges(changes []diff.TableDiff, filter map[string]bool) []diff.TableDiff {
+	if len(filter) == 0 {
+		return changes
+	}
+	result := make([]diff.TableDiff, 0, len(changes))
+	for _, change := range changes {
+		if tableMatchesFilter(change.Table, filter) {
+			result = append(result, change)
+		}
+	}
+	return result
+}
+
+func filterRowDeltas(deltas []diff.TableRowDelta, filter map[string]bool) []diff.TableRowDelta {
+	if len(filter) == 0 {
+		return deltas
+	}
+	result := make([]diff.TableRowDelta, 0, len(deltas))
+	for _, delta := range deltas {
+		if tableMatchesFilter(delta.Table, filter) {
+			result = append(result, delta)
+		}
+	}
+	return result
+}
+
+func tableMatchesFilter(table string, filter map[string]bool) bool {
+	if filter[table] {
+		return true
+	}
+	if dot := strings.LastIndex(table, "."); dot >= 0 && dot+1 < len(table) {
+		return filter[table[dot+1:]]
+	}
+	return false
 }
 
 func hintForCreateError(message, requiredPrefix string) string {

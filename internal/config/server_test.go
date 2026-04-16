@@ -61,6 +61,13 @@ sync:
   snapshot_interval_minutes: 30
   snapshot_retention: 5
   long_query_guard_seconds: 300
+
+proxy:
+  enabled: true
+  listen: "0.0.0.0:3306"
+  routing_mode: "user"
+  resume_timeout: "45s"
+  max_connections: 250
 `
 
 	dir := t.TempDir()
@@ -144,6 +151,23 @@ sync:
 	}
 	if cfg.Sync.Parallelism != 4 {
 		t.Errorf("Sync.Parallelism = %d, want 4", cfg.Sync.Parallelism)
+	}
+
+	// Proxy
+	if !cfg.Proxy.Enabled {
+		t.Error("Proxy.Enabled = false, want true")
+	}
+	if cfg.Proxy.Listen != "0.0.0.0:3306" {
+		t.Errorf("Proxy.Listen = %q, want %q", cfg.Proxy.Listen, "0.0.0.0:3306")
+	}
+	if cfg.Proxy.RoutingMode != "user" {
+		t.Errorf("Proxy.RoutingMode = %q, want %q", cfg.Proxy.RoutingMode, "user")
+	}
+	if cfg.Proxy.ResumeTimeout != "45s" {
+		t.Errorf("Proxy.ResumeTimeout = %q, want %q", cfg.Proxy.ResumeTimeout, "45s")
+	}
+	if cfg.Proxy.MaxConns != 250 {
+		t.Errorf("Proxy.MaxConns = %d, want 250", cfg.Proxy.MaxConns)
 	}
 }
 
@@ -232,6 +256,18 @@ source:
 	}
 	if cfg.Docker.Network != "mitosis-net" {
 		t.Errorf("Docker.Network = %q, want default %q", cfg.Docker.Network, "mitosis-net")
+	}
+	if cfg.Proxy.Listen != "0.0.0.0:3306" {
+		t.Errorf("Proxy.Listen = %q, want default %q", cfg.Proxy.Listen, "0.0.0.0:3306")
+	}
+	if cfg.Proxy.RoutingMode != "user" {
+		t.Errorf("Proxy.RoutingMode = %q, want default %q", cfg.Proxy.RoutingMode, "user")
+	}
+	if cfg.Proxy.ResumeTimeout != "30s" {
+		t.Errorf("Proxy.ResumeTimeout = %q, want default %q", cfg.Proxy.ResumeTimeout, "30s")
+	}
+	if cfg.Proxy.MaxConns != 200 {
+		t.Errorf("Proxy.MaxConns = %d, want default 200", cfg.Proxy.MaxConns)
 	}
 }
 

@@ -68,7 +68,7 @@ func TestRunSyncInitBackgroundReturnsHint(t *testing.T) {
 	if !strings.Contains(out.String(), "Sync started in background.") {
 		t.Errorf("output = %q, want background confirmation", out.String())
 	}
-	if !strings.Contains(out.String(), "mitosis sync status") {
+	if !strings.Contains(out.String(), "mitosis admin sync status") {
 		t.Errorf("output = %q, want sync status hint", out.String())
 	}
 }
@@ -143,7 +143,7 @@ func TestRunSyncInitForegroundPrintsSummary(t *testing.T) {
 	if !strings.Contains(out.String(), "Duration: 5m0s") {
 		t.Errorf("output = %q, want duration", out.String())
 	}
-	if !strings.Contains(out.String(), "Next: mitosis branch create <name>") {
+	if !strings.Contains(out.String(), "Next: mitosis create <name>") {
 		t.Errorf("output = %q, want next-step hint", out.String())
 	}
 }
@@ -178,7 +178,7 @@ func TestRunSyncInitForegroundReturnsRecoveryHintOnError(t *testing.T) {
 	if !errors.As(err, &cliErr) {
 		t.Fatalf("error type = %T, want *cliError", err)
 	}
-	if !strings.Contains(cliErr.Hint, "mitosis sync repair") {
+	if !strings.Contains(cliErr.Hint, "mitosis admin sync repair") {
 		t.Errorf("Hint = %q, want repair guidance", cliErr.Hint)
 	}
 }

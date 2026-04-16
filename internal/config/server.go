@@ -18,6 +18,7 @@ type ServerConfig struct {
 	API       ServerAPIConfig    `yaml:"api"`
 	Sync      SyncConfig         `yaml:"sync"`
 	Metrics   MetricsConfig      `yaml:"metrics"`
+	Proxy     ProxyConfig        `yaml:"proxy"`
 }
 
 // MetricsConfig controls the Prometheus metrics endpoint.
@@ -52,9 +53,18 @@ type ServerAPIConfig struct {
 
 // TLSConfig controls TLS behavior for the API listener.
 type TLSConfig struct {
-	Mode     string `yaml:"mode"`      // "self_signed", "provided", "disabled"
+	Mode     string `yaml:"mode"` // "self_signed", "provided", "disabled"
 	CertFile string `yaml:"cert_file"`
 	KeyFile  string `yaml:"key_file"`
+}
+
+// ProxyConfig controls the optional TCP proxy listener.
+type ProxyConfig struct {
+	Enabled       bool   `yaml:"enabled"`
+	Listen        string `yaml:"listen"`
+	RoutingMode   string `yaml:"routing_mode"`
+	ResumeTimeout string `yaml:"resume_timeout"`
+	MaxConns      int    `yaml:"max_connections"`
 }
 
 // LoadServerConfig reads a YAML file into a ServerConfig, applies defaults,
@@ -124,6 +134,18 @@ func applyServerDefaults(cfg *ServerConfig) {
 	}
 	if cfg.Metrics.Listen == "" {
 		cfg.Metrics.Listen = "127.0.0.1:9100"
+	}
+	if cfg.Proxy.Listen == "" {
+		cfg.Proxy.Listen = "0.0.0.0:3306"
+	}
+	if cfg.Proxy.RoutingMode == "" {
+		cfg.Proxy.RoutingMode = "user"
+	}
+	if cfg.Proxy.ResumeTimeout == "" {
+		cfg.Proxy.ResumeTimeout = "30s"
+	}
+	if cfg.Proxy.MaxConns == 0 {
+		cfg.Proxy.MaxConns = 200
 	}
 }
 

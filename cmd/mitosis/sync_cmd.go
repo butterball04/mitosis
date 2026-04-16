@@ -213,7 +213,7 @@ func runSyncInit(out io.Writer, c syncAPI, force, background bool) error {
 			return nil
 		}
 		fmt.Fprintln(out, "Sync started in background.")
-		fmt.Fprintln(out, "Check progress with: mitosis sync status")
+		fmt.Fprintln(out, "Check progress with: mitosis admin sync status")
 		return nil
 	}
 
@@ -417,16 +417,16 @@ func renderSyncSummary(status *client.SyncStatusResponse) string {
 	}
 
 	return fmt.Sprintf(
-		"\n+-----------------------------+\n| Sync Complete               |\n| Duration: %-17s |\n| Snapshot: %-17s |\n+-----------------------------+\nNext: mitosis branch create <name>\n",
+		"\n+-----------------------------+\n| Sync Complete               |\n| Duration: %-17s |\n| Snapshot: %-17s |\n+-----------------------------+\nNext: mitosis create <name>\n",
 		duration,
 		firstNonEmpty(status.LastSnapshotName, "latest"),
 	)
 }
 
 func renderSyncFailure(status *client.SyncStatusResponse) string {
-	recovery := "mitosis sync init --force"
+	recovery := "mitosis admin sync init --force"
 	if status.ErrorClass == "replication" {
-		recovery = "mitosis sync repair"
+		recovery = "mitosis admin sync repair"
 	}
 	failedPhase := firstNonEmpty(status.ErrorClass, status.Phase)
 	return fmt.Sprintf(
@@ -438,9 +438,9 @@ func renderSyncFailure(status *client.SyncStatusResponse) string {
 }
 
 func syncFailureError(status *client.SyncStatusResponse) error {
-	recovery := "mitosis sync init --force"
+	recovery := "mitosis admin sync init --force"
 	if status.ErrorClass == "replication" {
-		recovery = "mitosis sync repair"
+		recovery = "mitosis admin sync repair"
 	}
 
 	return &cliError{

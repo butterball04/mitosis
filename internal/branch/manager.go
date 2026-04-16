@@ -91,7 +91,7 @@ func (mgr *Manager) Create(name string, fromSnapshot string, options ...CreateOp
 	if err := ValidateName(name); err != nil {
 		return nil, fmt.Errorf("invalid branch name: %w", err)
 	}
-	if mgr.config.RequiredPrefix != "" && !strings.HasPrefix(name, mgr.config.RequiredPrefix) {
+	if mgr.config.RequiredPrefix != "" && !strings.HasPrefix(name, mgr.config.RequiredPrefix) && !isInternalBranchName(name) {
 		return nil, fmt.Errorf("branch name %q must start with required prefix %q", name, mgr.config.RequiredPrefix)
 	}
 
@@ -196,13 +196,17 @@ func (mgr *Manager) effectiveTTL(options ...CreateOptions) time.Duration {
 	return mgr.config.DefaultTTL
 }
 
+func isInternalBranchName(name string) bool {
+	return strings.HasPrefix(name, "verify-")
+}
+
 func (mgr *Manager) Delete(name string) error {
 	mgr.mu.Lock()
 
 	b, exists := mgr.branches[name]
 	if !exists {
 		mgr.mu.Unlock()
-		return fmt.Errorf("branch %q not found", name)
+		return nil
 	}
 
 	mgr.runtime.DeleteBranch(context.TODO(), name)
@@ -364,6 +368,20 @@ func (mgr *Manager) SyncState() SyncState {
 // after each transition).
 func (mgr *Manager) SyncStatePtr() *SyncState {
 	return &mgr.sync
+}
+
+// IsBranchReady reports whether the branch runtime is ready to accept connections.
+func (mgr *Manager) IsBranchReady(ctx context.Context, name string) bool {
+	mgr.mu.RLock()
+	defer mgr.mu.RUnlock()
+
+	if mgr.runtime == nil {
+		return false
+	}
+	if _, exists := mgr.branches[name]; !exists {
+		return false
+	}
+	return mgr.runtime.IsBranchReady(ctx, name)
 }
 
 // ListSnapshots returns the list of ZFS snapshots.

@@ -8,7 +8,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"strings"
+
+	"github.com/butterball04/mitosis/internal/diff"
+	"github.com/butterball04/mitosis/internal/verify"
 )
 
 type Client struct {
@@ -37,8 +42,10 @@ type BranchInfo struct {
 	Port                float64 `json:"port"`
 	User                string  `json:"user"`
 	Status              string  `json:"status"`
+	DSN                 string  `json:"dsn,omitempty"`
 	ConnectionString    string  `json:"connection_string"`
 	Snapshot            string  `json:"snapshot"`
+	SnapshotAgeSeconds  int64   `json:"snapshot_age_seconds,omitempty"`
 	DiskUsageBytes      float64 `json:"disk_usage_bytes"`
 	CreatedAt           string  `json:"created_at"`
 	ExpiresAt           string  `json:"expires_at,omitempty"`
@@ -135,8 +142,17 @@ func (c *Client) GetBranch(name string) (*BranchInfo, error) {
 	return &result, nil
 }
 
-func (c *Client) DeleteBranch(name string) error {
-	return c.del("/api/v1/branches/" + name)
+type DeleteResult struct {
+	Name    string `json:"name"`
+	Deleted bool   `json:"deleted"`
+}
+
+func (c *Client) DeleteBranch(name string) (*DeleteResult, error) {
+	var result DeleteResult
+	if err := c.del("/api/v1/branches/"+name, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
 }
 
 func (c *Client) SuspendBranch(name string) error {
@@ -158,13 +174,56 @@ type ConnectInfo struct {
 	Port             float64 `json:"port"`
 	Username         string  `json:"username"`
 	Password         string  `json:"password"`
+	DSN              string  `json:"dsn,omitempty"`
 	ConnectionString string  `json:"connection_string"`
+	Resumed          bool    `json:"resumed,omitempty"`
 }
 
 // ConnectBranch calls the connect endpoint to retrieve full connection credentials.
 func (c *Client) ConnectBranch(name string) (*ConnectInfo, error) {
 	var result ConnectInfo
 	if err := c.post("/api/v1/branches/"+name+"/connect", nil, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+func (c *Client) DiffBranch(name string, tables []string, schemaOnly bool) (*diff.Result, error) {
+	values := url.Values{}
+	if len(tables) > 0 {
+		values.Set("tables", strings.Join(tables, ","))
+	}
+	if schemaOnly {
+		values.Set("schema_only", "true")
+	}
+
+	path := "/api/v1/branches/" + name + "/diff"
+	if encoded := values.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+
+	var result diff.Result
+	if err := c.get(path, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+func (c *Client) VerifyMigration(req verify.MigrationRequest) (*verify.MigrationResult, error) {
+	body := map[string]any{
+		"sql":  req.SQL,
+		"tool": req.Tool,
+		"keep": req.Keep,
+	}
+	if req.File != "" {
+		body["file"] = req.File
+	}
+	if req.TTL > 0 {
+		body["ttl"] = req.TTL.String()
+	}
+
+	var result verify.MigrationResult
+	if err := c.post("/api/v1/verify/migration", body, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -325,7 +384,13 @@ func (c *Client) post(path string, body any, result any) error {
 	return nil
 }
 
-func (c *Client) del(path string) error {
-	_, err := c.do("DELETE", path, nil)
-	return err
+func (c *Client) del(path string, result any) error {
+	data, err := c.do("DELETE", path, nil)
+	if err != nil {
+		return err
+	}
+	if result != nil {
+		return json.Unmarshal(data, result)
+	}
+	return nil
 }

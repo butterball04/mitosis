@@ -36,22 +36,37 @@ var (
 func main() {
 	root := buildRootCmd()
 	if err := root.Execute(); err != nil {
-		renderCommandError(root.ErrOrStderr(), err)
-		os.Exit(1)
+		if shouldRenderCommandError(err) {
+			renderCommandError(root.ErrOrStderr(), err)
+		}
+		os.Exit(commandExitCode(err))
 	}
 }
 
 // buildRootCmd constructs the full cobra command tree.
 // Extracted so tests can inspect the registered commands without executing them.
 func buildRootCmd() *cobra.Command {
+	cobra.EnableCommandSorting = false
+
 	root := &cobra.Command{
 		Use:   "mitosis",
-		Short: "Instant, isolated database branches for development",
+		Short: "Prove your database change is safe before merge",
 		Example: strings.TrimSpace(`
   mitosis status
-  mitosis branch create dev-feature
-  mitosis branch connect dev-feature --shell
+  mitosis create dev-feature
+  mitosis connect dev-feature --shell
+  mitosis diff dev-feature
 `),
+		// Run on bare `mitosis` (no subcommand, no --help): print the
+		// banner then fall through to the default help output. Every
+		// subcommand has its own Run/RunE, so this only fires when the
+		// user invokes the binary with no args.
+		Run: func(cmd *cobra.Command, args []string) {
+			if !quietOut && !jsonOut {
+				PrintBanner(cmd.OutOrStdout(), !noColor)
+			}
+			_ = cmd.Help()
+		},
 	}
 	root.SilenceUsage = true
 	root.SilenceErrors = true
@@ -64,14 +79,22 @@ func buildRootCmd() *cobra.Command {
 	root.PersistentFlags().BoolVar(&noColor, "no-color", false, "disable ANSI color output")
 	root.PersistentFlags().BoolVar(&insecureSkipTLSVerify, "insecure-skip-tls-verify", false, "skip TLS certificate verification (development only)")
 
-	root.AddCommand(branchCmd())
-	root.AddCommand(syncCmd())
+	root.AddCommand(createCmd())
+	root.AddCommand(connectCmd())
+	root.AddCommand(diffCmd())
+	root.AddCommand(verifyCmd())
+	root.AddCommand(deleteCmd())
+	root.AddCommand(listCmd())
 	root.AddCommand(statusCmd())
-	root.AddCommand(daemonCmd())
-	root.AddCommand(initCmd())
-	root.AddCommand(setupCmd())
-	root.AddCommand(doctorCmd())
 	root.AddCommand(versionCmd())
+	root.AddCommand(adminCmd())
+
+	root.AddCommand(branchAliasCmd())
+	root.AddCommand(syncAliasCmd())
+	root.AddCommand(deprecatedAlias("daemon", "admin daemon", daemonCmd()))
+	root.AddCommand(deprecatedAlias("setup", "admin connector add", setupCmd()))
+	root.AddCommand(deprecatedAlias("doctor", "admin health", doctorCmd()))
+	root.AddCommand(deprecatedAlias("init", "admin connector add", initCmd()))
 
 	return root
 }
@@ -192,7 +215,7 @@ func branchCreateCmd() *cobra.Command {
 
 			if jsonOut {
 				if urlOnly {
-					return emitJSON(cmd.OutOrStdout(), map[string]any{"connection_string": b.ConnectionString})
+					return emitJSON(cmd.OutOrStdout(), map[string]any{"connection_string": preferredDSN(b.DSN, b.ConnectionString)})
 				}
 				return emitJSON(cmd.OutOrStdout(), b)
 			}
@@ -200,21 +223,23 @@ func branchCreateCmd() *cobra.Command {
 				return nil
 			}
 			if urlOnly {
-				fmt.Fprintln(cmd.OutOrStdout(), b.ConnectionString)
+				fmt.Fprintln(cmd.OutOrStdout(), preferredDSN(b.DSN, b.ConnectionString))
 				return nil
 			}
 
-			fmt.Fprintf(cmd.OutOrStdout(), "✓ Branch %q created\n\n", b.Name)
-			fmt.Fprintf(cmd.OutOrStdout(), "  Host:  %s\n", b.Host)
-			fmt.Fprintf(cmd.OutOrStdout(), "  Port:  %.0f\n", b.Port)
-			fmt.Fprintf(cmd.OutOrStdout(), "  User:  %s\n\n", b.User)
-			if b.ExpiresAt != "" {
-				fmt.Fprintf(cmd.OutOrStdout(), "  TTL:   %s remaining\n\n", formatTTLRemaining(b.TTLRemainingSeconds))
+			fmt.Fprintf(cmd.OutOrStdout(), "Branch %q created\n\n", b.Name)
+			fmt.Fprintf(cmd.OutOrStdout(), "  DSN:        %s\n", preferredDSN(b.DSN, b.ConnectionString))
+			fmt.Fprintf(cmd.OutOrStdout(), "  Snapshot:   %s", firstNonEmpty(b.Snapshot, "unknown"))
+			if b.SnapshotAgeSeconds > 0 {
+				fmt.Fprintf(cmd.OutOrStdout(), " (%s old)", formatAgeSeconds(b.SnapshotAgeSeconds))
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "  mysql -h %s -P %.0f -u %s\n", b.Host, b.Port, b.User)
-			fmt.Fprintf(cmd.OutOrStdout(), "  %s\n\n", b.ConnectionString)
-			fmt.Fprintf(cmd.OutOrStdout(), "  Delete when done:\n")
-			fmt.Fprintf(cmd.OutOrStdout(), "    mitosis branch delete %s\n", b.Name)
+			fmt.Fprintln(cmd.OutOrStdout())
+			if b.ExpiresAt != "" {
+				fmt.Fprintf(cmd.OutOrStdout(), "  Expires:    %s remaining\n", formatTTLRemaining(b.TTLRemainingSeconds))
+			}
+			fmt.Fprintln(cmd.OutOrStdout())
+			fmt.Fprintf(cmd.OutOrStdout(), "  Connect:    mitosis connect %s --shell\n", b.Name)
+			fmt.Fprintf(cmd.OutOrStdout(), "  Delete:     mitosis delete %s\n", b.Name)
 			return nil
 		},
 	}
@@ -241,6 +266,7 @@ func branchListCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			branches = visibleBranches(branches)
 
 			sort.Slice(branches, func(i, j int) bool {
 				return branches[i].Name < branches[j].Name
@@ -291,7 +317,7 @@ func branchConnectCmd() *cobra.Command {
 			if shell && (jsonOut || urlOnly) {
 				return &cliError{
 					Message: "branch connect --shell cannot be combined with --json or --url",
-					Hint:    "run `mitosis branch connect <name> --shell` by itself",
+					Hint:    "run `mitosis connect <name> --shell` by itself",
 				}
 			}
 			if useTunnel && jsonOut {
@@ -318,6 +344,7 @@ func branchConnectCmd() *cobra.Command {
 				info.Host = clientCfg.Connect.Host
 				info.ConnectionString = fmt.Sprintf("mysql://%s:%s@%s:%.0f",
 					info.Username, info.Password, info.Host, info.Port)
+				info.DSN = info.ConnectionString
 			}
 
 			// --tunnel: start SSH tunnel and rewrite host/port
@@ -354,11 +381,12 @@ func branchConnectCmd() *cobra.Command {
 				info.Port = float64(tun.LocalPort)
 				info.ConnectionString = fmt.Sprintf("mysql://%s:%s@%s:%d",
 					info.Username, info.Password, tun.LocalHost, tun.LocalPort)
+				info.DSN = info.ConnectionString
 			}
 
 			if jsonOut {
 				if urlOnly {
-					return emitJSON(cmd.OutOrStdout(), map[string]any{"connection_string": info.ConnectionString})
+					return emitJSON(cmd.OutOrStdout(), map[string]any{"connection_string": preferredDSN(info.DSN, info.ConnectionString)})
 				}
 				return emitJSON(cmd.OutOrStdout(), info)
 			}
@@ -366,9 +394,13 @@ func branchConnectCmd() *cobra.Command {
 			// --url: print DSN only
 			if urlOnly {
 				if !quietOut {
-					fmt.Fprintln(cmd.OutOrStdout(), info.ConnectionString)
+					fmt.Fprintln(cmd.OutOrStdout(), preferredDSN(info.DSN, info.ConnectionString))
 				}
 				return nil
+			}
+
+			if info.Resumed && !quietOut {
+				fmt.Fprintln(cmd.OutOrStdout(), "Resuming branch...")
 			}
 
 			// --shell: exec into mysql with credentials via defaults-extra-file
@@ -384,14 +416,11 @@ func branchConnectCmd() *cobra.Command {
 				return nil
 			}
 			maskedPassword := maskPassword(info.Password)
-			fmt.Fprintf(cmd.OutOrStdout(), "  Host:      %s\n", info.Host)
-			fmt.Fprintf(cmd.OutOrStdout(), "  Port:      %.0f\n", info.Port)
+			fmt.Fprintf(cmd.OutOrStdout(), "  DSN:       %s\n", preferredDSN(info.DSN, info.ConnectionString))
 			fmt.Fprintf(cmd.OutOrStdout(), "  Username:  %s\n", info.Username)
 			fmt.Fprintf(cmd.OutOrStdout(), "  Password:  %s\n\n", maskedPassword)
-			fmt.Fprintf(cmd.OutOrStdout(), "  mysql -h %s -P %.0f -u %s -p\n", info.Host, info.Port, info.Username)
-			fmt.Fprintf(cmd.OutOrStdout(), "  %s\n\n", info.ConnectionString)
-			fmt.Fprintf(cmd.OutOrStdout(), "  Reveal password:    mitosis branch connect %s --url\n", args[0])
-			fmt.Fprintf(cmd.OutOrStdout(), "  Open MySQL shell:   mitosis branch connect %s --shell\n", args[0])
+			fmt.Fprintf(cmd.OutOrStdout(), "  Reveal password:  mitosis connect %s --url\n", args[0])
+			fmt.Fprintf(cmd.OutOrStdout(), "  Open shell:       mitosis connect %s --shell\n", args[0])
 
 			if tun != nil {
 				fmt.Fprintf(cmd.OutOrStdout(), "\n  Tunnel active. Press Ctrl+C to close.\n")
@@ -404,6 +433,7 @@ func branchConnectCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&shell, "shell", false, "open mysql CLI directly via --defaults-extra-file")
 	cmd.Flags().BoolVar(&useTunnel, "tunnel", false, "establish SSH tunnel to branch port")
+	_ = cmd.Flags().MarkHidden("tunnel")
 	return cmd
 }
 
@@ -469,16 +499,21 @@ func branchDeleteCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if err := c.DeleteBranch(args[0]); err != nil {
+			result, err := c.DeleteBranch(args[0])
+			if err != nil {
 				return err
 			}
 			if jsonOut {
-				return emitJSON(cmd.OutOrStdout(), map[string]any{"deleted": true, "name": args[0]})
+				return emitJSON(cmd.OutOrStdout(), result)
 			}
 			if quietOut {
 				return nil
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "✓ Branch %q deleted\n", args[0])
+			if result.Deleted {
+				fmt.Fprintf(cmd.OutOrStdout(), "Branch %q deleted\n", args[0])
+			} else {
+				fmt.Fprintf(cmd.OutOrStdout(), "Branch %q did not exist. Nothing to delete.\n", args[0])
+			}
 			return nil
 		},
 	}
@@ -506,7 +541,7 @@ func branchSuspendCmd() *cobra.Command {
 			if quietOut {
 				return nil
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "✓ Branch %q suspended. Resume with: mitosis branch resume %s\n", args[0], args[0])
+			fmt.Fprintf(cmd.OutOrStdout(), "✓ Branch %q suspended. Resume by reconnecting with: mitosis connect %s\n", args[0], args[0])
 			return nil
 		},
 	}
@@ -681,6 +716,28 @@ func totalBranchDiskUsage(branches []client.BranchInfo) float64 {
 	return total
 }
 
+func visibleBranches(branches []client.BranchInfo) []client.BranchInfo {
+	filtered := make([]client.BranchInfo, 0, len(branches))
+	for _, branch := range branches {
+		if strings.HasPrefix(branch.Name, "verify-") {
+			continue
+		}
+		filtered = append(filtered, branch)
+	}
+	return filtered
+}
+
+func preferredDSN(dsn, connectionString string) string {
+	return firstNonEmpty(dsn, connectionString)
+}
+
+func formatAgeSeconds(seconds int64) string {
+	if seconds <= 0 {
+		return "0s"
+	}
+	return (time.Duration(seconds) * time.Second).Round(time.Minute).String()
+}
+
 func deriveSystemHealth(status map[string]any) string {
 	if running, ok := status["replication_running"].(bool); ok && !running {
 		return "unhealthy"
@@ -719,6 +776,8 @@ func renderSystemStatus(out io.Writer, status map[string]any) string {
 	}{
 		{"System Health:", statusText(out, health)},
 		{"Sync State:", renderStatusSyncValue(out, status)},
+		{"Snapshot:", renderSnapshotFreshness(status)},
+		{"Proxy:", renderProxyStatus(out, status)},
 		{"Replication Lag:", renderReplicationLag(out, status)},
 		{"Branches:", fmt.Sprintf("%.0f running, %.0f suspended, %.0f total (max %.0f)", active, suspended, total, maxBranches)},
 		{"Policies:", policies},
@@ -773,4 +832,25 @@ func renderReplicationLag(out io.Writer, status map[string]any) string {
 	}
 
 	return styleText(out, "dim", "unknown")
+}
+
+func renderProxyStatus(out io.Writer, status map[string]any) string {
+	proxyObj, ok := status["proxy"].(map[string]any)
+	if !ok || proxyObj == nil {
+		return styleText(out, "dim", "disabled")
+	}
+
+	listen := policyValue(proxyObj["listen"], "unknown")
+	routingMode := policyValue(proxyObj["routing_mode"], "unknown")
+	activeConnections, _ := numberValue(proxyObj["active_connections"])
+	return fmt.Sprintf("%s (%s, %.0f active)", listen, routingMode, activeConnections)
+}
+
+func renderSnapshotFreshness(status map[string]any) string {
+	snapshot := policyValue(status["last_snapshot_name"], "unknown")
+	ageSeconds, ok := numberValue(status["snapshot_age_seconds"])
+	if !ok || ageSeconds <= 0 {
+		return snapshot
+	}
+	return fmt.Sprintf("%s (%s old)", snapshot, formatAgeSeconds(int64(ageSeconds)))
 }

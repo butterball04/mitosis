@@ -134,12 +134,12 @@ func (m *mockRuntime) GetActiveConnections(_ context.Context, branchName string,
 
 func newTestManager(z zfs.Manager, m connector.BranchRuntime) *branch.Manager {
 	return branch.NewManager(z, m, branch.ManagerConfig{
-		PortRangeStart:  4001,
-		PortRangeEnd:    4010,
-		MaxBranches:     10,
-		DefaultZFSQuota: "10G",
+		PortRangeStart:   4001,
+		PortRangeEnd:     4010,
+		MaxBranches:      10,
+		DefaultZFSQuota:  "10G",
 		AdvertiseAddress: "10.0.1.50",
-		StateFile:       "", // no persistence in tests
+		StateFile:        "", // no persistence in tests
 	})
 }
 
@@ -199,10 +199,10 @@ func TestCreateBranchEnforcesMaxLimit(t *testing.T) {
 	z := newMockZFS()
 	m := newMockRuntime()
 	mgr := branch.NewManager(z, m, branch.ManagerConfig{
-		PortRangeStart:  4001,
-		PortRangeEnd:    4010,
-		MaxBranches:     2,
-		DefaultZFSQuota: "10G",
+		PortRangeStart:   4001,
+		PortRangeEnd:     4010,
+		MaxBranches:      2,
+		DefaultZFSQuota:  "10G",
 		AdvertiseAddress: "10.0.1.50",
 	})
 
@@ -247,8 +247,8 @@ func TestDeleteNonexistentBranch(t *testing.T) {
 	mgr := newTestManager(z, m)
 
 	err := mgr.Delete("nonexistent")
-	if err == nil {
-		t.Fatal("Delete() expected error for nonexistent branch, got nil")
+	if err != nil {
+		t.Fatalf("Delete() expected nil for nonexistent branch, got %v", err)
 	}
 }
 

@@ -5,8 +5,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/butterball04/mitosis/internal/client"
+	"github.com/butterball04/mitosis/internal/verify"
 )
 
 func newTestAPI(t *testing.T) *httptest.Server {
@@ -169,9 +171,12 @@ func TestClientDeleteBranch(t *testing.T) {
 	defer ts.Close()
 
 	c := client.New(ts.URL, "test-token")
-	err := c.DeleteBranch("feat-1")
+	result, err := c.DeleteBranch("feat-1")
 	if err != nil {
 		t.Fatalf("DeleteBranch() error: %v", err)
+	}
+	if !result.Deleted {
+		t.Fatal("DeleteBranch() = deleted false, want true")
 	}
 }
 
@@ -226,6 +231,102 @@ func TestClientConnectBranch(t *testing.T) {
 	}
 	if info.ConnectionString != "mysql://root:s3cret-pass@10.0.1.50:4001" {
 		t.Errorf("ConnectionString = %q", info.ConnectionString)
+	}
+}
+
+func TestClientDiffBranch(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/branches/feat-1/diff" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		if got := r.URL.Query().Get("tables"); got != "users,orders" {
+			t.Fatalf("tables query = %q, want users,orders", got)
+		}
+		if got := r.URL.Query().Get("schema_only"); got != "true" {
+			t.Fatalf("schema_only query = %q, want true", got)
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"branch":               "feat-1",
+			"base_snapshot":        "snap-20260411-120000",
+			"snapshot_age_seconds": 3600,
+			"schema_changes": []map[string]any{
+				{
+					"table": "app.users",
+					"changes": []map[string]any{
+						{"type": "add_column", "column": "email_verified", "definition": "tinyint(1) DEFAULT 0"},
+					},
+				},
+			},
+			"row_deltas": []map[string]any{},
+		})
+	}))
+	defer ts.Close()
+
+	c := client.New(ts.URL, "test-token")
+	result, err := c.DiffBranch("feat-1", []string{"users", "orders"}, true)
+	if err != nil {
+		t.Fatalf("DiffBranch() error: %v", err)
+	}
+	if result.Branch != "feat-1" {
+		t.Fatalf("Branch = %q, want feat-1", result.Branch)
+	}
+	if len(result.SchemaChanges) != 1 {
+		t.Fatalf("len(schema_changes) = %d, want 1", len(result.SchemaChanges))
+	}
+	if len(result.RowDeltas) != 0 {
+		t.Fatalf("row_deltas = %#v, want empty", result.RowDeltas)
+	}
+}
+
+func TestClientVerifyMigration(t *testing.T) {
+	var body map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/verify/migration" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode request body: %v", err)
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"result":       "pass_with_warnings",
+			"file":         "001_add_column.sql",
+			"duration_ms":  250,
+			"statements":   1,
+			"risk_summary": "caution",
+			"risks": []map[string]any{
+				{"statement": "ALTER TABLE users DROP COLUMN old_flag", "risk": "caution", "reason": "drop column can trigger rebuild"},
+			},
+			"warnings": []string{"Ephemeral branch preserved for debugging"},
+			"caveat":   verify.PerformanceCaveat,
+		})
+	}))
+	defer ts.Close()
+
+	c := client.New(ts.URL, "test-token")
+	result, err := c.VerifyMigration(verify.MigrationRequest{
+		SQL:  "ALTER TABLE users DROP COLUMN old_flag;",
+		Tool: "raw",
+		Keep: true,
+		File: "001_add_column.sql",
+		TTL:  5 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("VerifyMigration() error: %v", err)
+	}
+	if body["sql"] != "ALTER TABLE users DROP COLUMN old_flag;" {
+		t.Fatalf("sql = %v, want ALTER TABLE users DROP COLUMN old_flag;", body["sql"])
+	}
+	if body["file"] != "001_add_column.sql" {
+		t.Fatalf("file = %v, want 001_add_column.sql", body["file"])
+	}
+	if body["ttl"] != "5m0s" {
+		t.Fatalf("ttl = %v, want 5m0s", body["ttl"])
+	}
+	if result.Result != "pass_with_warnings" {
+		t.Fatalf("Result = %q, want pass_with_warnings", result.Result)
+	}
+	if result.RiskSummary != "caution" {
+		t.Fatalf("RiskSummary = %q, want caution", result.RiskSummary)
 	}
 }
 

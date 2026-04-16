@@ -482,51 +482,51 @@ tests/integration/golden_path_v2_test.go:
 Use this checklist to track progress. Mark items `[x]` as they are completed. Update this file directly after each sub-task.
 
 ### Step 1: Developer/Admin Command Split
-- [ ] 1.1 Admin subcommand tree (`cmd/mitosis/admin.go`)
-- [ ] 1.2 Top-level developer commands in `buildRootCmd()`
-- [ ] 1.3 `deprecatedAlias()` helper and v1.5 command aliases
-- [ ] 1.4 Developer-first `--help` output
-- [ ] Step 1 complete: `go test ./...` passes
+- [x] 1.1 Admin subcommand tree (`cmd/mitosis/admin.go`)
+- [x] 1.2 Top-level developer commands in `buildRootCmd()`
+- [x] 1.3 `deprecatedAlias()` helper and v1.5 command aliases
+- [x] 1.4 Developer-first `--help` output
+- [x] Step 1 complete: `go test ./...` passes
 - [ ] **IT-V2-1**: Command split and aliases integration test
 
 ### Step 2: TCP Proxy
-- [ ] 2.1 TCP proxy core (`internal/proxy/proxy.go`)
-- [ ] 2.2 MySQL handshake parsing and branch extraction (`internal/proxy/handshake.go`)
-- [ ] 2.3 ManagerResolver adapter (`internal/proxy/resolver.go`)
-- [ ] 2.4 ProxyConfig in server config
-- [ ] 2.5 Proxy integration in daemon
-- [ ] 2.6 Connection lifecycle (accept -> route -> resume -> forward)
-- [ ] Step 2 complete: `go test ./...` passes
+- [x] 2.1 TCP proxy core (`internal/proxy/proxy.go`)
+- [x] 2.2 MySQL handshake parsing and branch extraction (`internal/proxy/handshake.go`)
+- [x] 2.3 ManagerResolver adapter (`internal/proxy/resolver.go`)
+- [x] 2.4 ProxyConfig in server config
+- [x] 2.5 Proxy integration in daemon
+- [x] 2.6 Connection lifecycle (accept -> route -> resume -> forward)
+- [x] Step 2 complete: `go test ./...` passes
 - [ ] **IT-V2-2**: TCP proxy integration test
 
 ### Step 3: Stable DSN Create + Auto-Resume Connect + Idempotent Delete
-- [ ] 3.1 DSN and snapshot age in branch create response
-- [ ] 3.2 Auto-resume in connect endpoint
-- [ ] 3.3 Idempotent delete in API and manager
-- [ ] 3.4 Updated `mitosis create` CLI output
-- [ ] 3.5 Updated `mitosis connect` CLI with auto-resume
-- [ ] 3.6 Updated `mitosis delete` CLI (idempotent)
-- [ ] 3.7 Updated `mitosis status` with proxy and snapshot freshness
-- [ ] Step 3 complete: `go test ./...` passes
+- [x] 3.1 DSN and snapshot age in branch create response
+- [x] 3.2 Auto-resume in connect endpoint
+- [x] 3.3 Idempotent delete in API and manager
+- [x] 3.4 Updated `mitosis create` CLI output
+- [x] 3.5 Updated `mitosis connect` CLI with auto-resume
+- [x] 3.6 Updated `mitosis delete` CLI (idempotent)
+- [x] 3.7 Updated `mitosis status` with proxy and snapshot freshness
+- [x] Step 3 complete: `go test ./...` passes
 - [ ] **IT-V2-3**: Stable DSN and lifecycle integration test
 
 ### Step 4: Schema Diff (`mitosis diff`)
-- [ ] 4.1 Diff result types and engine interface (`internal/diff/diff.go`)
-- [ ] 4.2 MySQL diff implementation (`internal/diff/mysql.go`)
-- [ ] 4.3 `GET /api/v1/branches/{name}/diff` endpoint
-- [ ] 4.4 `mitosis diff` command (`cmd/mitosis/diff_cmd.go`)
-- [ ] 4.5 Snapshot freshness warning
-- [ ] Step 4 complete: `go test ./...` passes
+- [x] 4.1 Diff result types and engine interface (`internal/diff/diff.go`)
+- [x] 4.2 MySQL diff implementation (`internal/diff/mysql.go`)
+- [x] 4.3 `GET /api/v1/branches/{name}/diff` endpoint
+- [x] 4.4 `mitosis diff` command (`cmd/mitosis/diff_cmd.go`)
+- [x] 4.5 Snapshot freshness warning
+- [x] Step 4 complete: `go test ./...` passes
 - [ ] **IT-V2-4**: Schema diff integration test
 
 ### Step 5: Migration Verification (`mitosis verify migration`)
-- [ ] 5.1 Verify runner and result types (`internal/verify/verify.go`)
-- [ ] 5.2 Risk classification heuristics (`internal/verify/risk.go`)
-- [ ] 5.3 `POST /api/v1/verify/migration` endpoint
-- [ ] 5.4 `mitosis verify migration` command (`cmd/mitosis/verify_cmd.go`)
-- [ ] 5.5 Ephemeral branch lifecycle (auto-name, short TTL, auto-cleanup)
-- [ ] 5.6 Exit codes (0=pass, 1=fail, 2=pass with warnings)
-- [ ] Step 5 complete: `go test ./...` passes
+- [x] 5.1 Verify runner and result types (`internal/verify/verify.go`)
+- [x] 5.2 Risk classification heuristics (`internal/verify/risk.go`)
+- [x] 5.3 `POST /api/v1/verify/migration` endpoint
+- [x] 5.4 `mitosis verify migration` command (`cmd/mitosis/verify_cmd.go`)
+- [x] 5.5 Ephemeral branch lifecycle (auto-name, short TTL, auto-cleanup)
+- [x] 5.6 Exit codes (0=pass, 1=fail, 2=pass with warnings)
+- [x] Step 5 complete: `go test ./...` passes
 - [ ] **IT-V2-5**: Migration verification integration test
 
 ### Step 6: Auth (`mitosis login`)

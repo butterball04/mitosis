@@ -26,6 +26,12 @@ type cliError struct {
 	Err         error
 }
 
+type exitCodeError struct {
+	Code   int
+	Silent bool
+	Err    error
+}
+
 func (e *cliError) Error() string {
 	switch {
 	case e == nil:
@@ -40,6 +46,24 @@ func (e *cliError) Error() string {
 }
 
 func (e *cliError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+func (e *exitCodeError) Error() string {
+	switch {
+	case e == nil:
+		return ""
+	case e.Err != nil:
+		return e.Err.Error()
+	default:
+		return fmt.Sprintf("command exited with status %d", e.Code)
+	}
+}
+
+func (e *exitCodeError) Unwrap() error {
 	if e == nil {
 		return nil
 	}
@@ -136,6 +160,25 @@ func renderCommandError(w io.Writer, err error) {
 	}
 }
 
+func commandExitCode(err error) int {
+	var exitErr *exitCodeError
+	if errors.As(err, &exitErr) && exitErr.Code > 0 {
+		return exitErr.Code
+	}
+	return 1
+}
+
+func shouldRenderCommandError(err error) bool {
+	var exitErr *exitCodeError
+	if errors.As(err, &exitErr) {
+		if exitErr.Silent {
+			return false
+		}
+		return exitErr.Err != nil
+	}
+	return true
+}
+
 func describeCommandError(err error) renderedError {
 	var cliErr *cliError
 	if errors.As(err, &cliErr) {
@@ -198,21 +241,21 @@ func fallbackHint(code, message string) string {
 	case code == "unauthorized" || strings.Contains(message, "missing bearer token"):
 		return "set MITOSIS_API_TOKEN or update the configured token, then retry"
 	case code == "branch_not_found":
-		return "run `mitosis branch list` to find a valid branch name"
+		return "run `mitosis list` to find a valid branch name"
 	case code == "sync_conflict" || strings.Contains(message, "another sync operation is in progress"):
-		return "check progress with `mitosis sync status` and wait for the current operation to finish"
+		return "check progress with `mitosis admin sync status` and wait for the current operation to finish"
 	case strings.Contains(message, "required prefix"):
 		return "create the branch with the required prefix shown in `mitosis status`"
 	case strings.Contains(message, "max branches"):
-		return "delete an old branch with `mitosis branch delete <name>` or increase `branches.max_branches`"
+		return "delete an old branch with `mitosis delete <name>` or increase `branches.max_branches`"
 	case strings.Contains(message, "invalid ttl"):
 		return "use a duration like `30m`, `4h`, or `24h`"
 	case strings.Contains(message, "load config"):
-		return "run `mitosis init` for a client config or `mitosis setup` on the server first"
+		return "run `mitosis admin connector add` on the server, then configure the client and retry"
 	case strings.Contains(message, "resolve API token"):
 		return "set the API token in your config or export `MITOSIS_API_TOKEN`"
 	case strings.Contains(message, "mysql client not found"):
-		return "install the mysql CLI, then retry `mitosis branch connect --shell`"
+		return "install the mysql CLI, then retry `mitosis connect --shell`"
 	default:
 		return ""
 	}
