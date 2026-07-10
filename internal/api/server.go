@@ -36,7 +36,7 @@ func NewRouter(mgr *branch.Manager, token string, opts ...RouterOption) http.Han
 	r.Use(authMiddleware(token))
 
 	r.Route("/api/v1", func(r chi.Router) {
-		r.Post("/branches", createBranch(mgr, cfg.proxy, cfg.sync))
+		r.Post("/branches", createBranch(mgr, cfg.proxy, cfg.sync, cfg.diff))
 		r.Get("/branches", listBranches(mgr))
 		r.Get("/branches/{name}", getBranch(mgr))
 		r.Delete("/branches/{name}", deleteBranch(mgr))
@@ -157,9 +157,10 @@ type createRequest struct {
 	Name         string `json:"name"`
 	FromSnapshot string `json:"from_snapshot"`
 	TTL          string `json:"ttl"`
+	AllowStale   bool   `json:"allow_stale"`
 }
 
-func createBranch(mgr *branch.Manager, proxy ProxyStatus, syncHandler SyncHandler) http.HandlerFunc {
+func createBranch(mgr *branch.Manager, proxy ProxyStatus, syncHandler SyncHandler, diffCfg DiffConfig) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req createRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -183,6 +184,19 @@ func createBranch(mgr *branch.Manager, proxy ProxyStatus, syncHandler SyncHandle
 			if *state.ReplicationLagSeconds > 120 {
 				writeErrorWithHint(w, http.StatusConflict, "replication_unhealthy", fmt.Sprintf("source replication lag is %ds", *state.ReplicationLagSeconds), "wait for replication lag to fall below 120s and retry")
 				return
+			}
+			if diffCfg.SnapshotIntervalMinutes > 0 && !req.AllowStale {
+				snapshots, err := mgr.ListSnapshots()
+				if err != nil || len(snapshots) == 0 {
+					writeErrorWithHint(w, http.StatusConflict, "connector_not_ready", "no eligible snapshot is available", "take a healthy snapshot and retry")
+					return
+				}
+				latest := snapshots[len(snapshots)-1]
+				maxAge := time.Duration(diffCfg.SnapshotIntervalMinutes*2) * time.Minute
+				if latest.CreatedAt.IsZero() || time.Since(latest.CreatedAt) > maxAge {
+					writeErrorWithHint(w, http.StatusConflict, "snapshot_too_stale", fmt.Sprintf("latest snapshot is older than %s", maxAge), "repair snapshot scheduling or retry with allow_stale=true after reviewing the risk")
+					return
+				}
 			}
 		}
 
@@ -537,6 +551,17 @@ func getStatus(mgr *branch.Manager, sh SyncHandler, proxy ProxyStatus, diffCfg D
 			state := sh.Status()
 			resp["last_snapshot_name"] = state.LastSnapshotName
 			resp["snapshot_age_seconds"] = statusSnapshotAgeSeconds(mgr, state.LastSnapshotName, time.Now())
+		}
+		if snapshots, err := mgr.ListSnapshots(); err == nil && len(snapshots) > 0 {
+			latest := snapshots[len(snapshots)-1]
+			if !latest.CreatedAt.IsZero() {
+				resp["last_snapshot_name"] = latest.Name
+				age := time.Since(latest.CreatedAt)
+				if age < 0 {
+					age = 0
+				}
+				resp["snapshot_age_seconds"] = int64(age.Seconds())
+			}
 		}
 		if diffCfg.SnapshotIntervalMinutes > 0 {
 			maxAgeSeconds := int64(diffCfg.SnapshotIntervalMinutes * 2 * 60)

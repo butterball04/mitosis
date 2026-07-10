@@ -299,6 +299,40 @@ func TestCreateBranchBlockedWhenReplicationStopped(t *testing.T) {
 	}
 }
 
+func TestCreateBranchBlockedWhenLatestSnapshotIsStale(t *testing.T) {
+	z := newMockZFS()
+	z.snapshots = []zfs.Snapshot{{
+		Name:    "mitosis-pool/base@snap-stale",
+		Created: time.Now().Add(-2 * time.Hour),
+	}}
+	mgr := branch.NewManager(z, newMockRuntime(), branch.ManagerConfig{PortRangeStart: 4001, PortRangeEnd: 4010, MaxBranches: 10})
+	lag := 0
+	sh := &mockSyncHandler{state: branch.SyncState{
+		Phase:                 branch.SyncPhaseReady,
+		ReplicationRunning:    true,
+		ReplicationLagSeconds: &lag,
+		ReplicationCheckedAt:  time.Now(),
+	}}
+	ts := httptest.NewServer(api.NewRouter(
+		mgr,
+		"test-token",
+		api.WithSyncHandler(sh),
+		api.WithDiffConfig(api.DiffConfig{SnapshotIntervalMinutes: 30}),
+	))
+	defer ts.Close()
+
+	resp := doRequest(t, "POST", ts.URL+"/api/v1/branches", `{"name":"blocked-stale"}`, "test-token")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusConflict)
+	}
+	result := parseErrorResponse(t, resp)
+	errorBody := result["error"].(map[string]any)
+	if errorBody["code"] != "snapshot_too_stale" {
+		t.Fatalf("error.code = %v", errorBody["code"])
+	}
+}
+
 func TestCreateBranchEndpointAcceptsTTL(t *testing.T) {
 	ts := newTestServer(t)
 	defer ts.Close()
@@ -987,6 +1021,44 @@ func TestStatusEndpointUsesZFSCreationTimeForLegacySnapshotName(t *testing.T) {
 	}
 	if result["snapshot_stale"] != true {
 		t.Fatalf("snapshot_stale = %v, want true", result["snapshot_stale"])
+	}
+}
+
+func TestStatusEndpointReconcilesToNewestZFSSnapshot(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	z := newMockZFS()
+	z.snapshots = []zfs.Snapshot{
+		{Name: "mitosis-pool/base@snap-old", Created: now.Add(-2 * time.Hour)},
+		{Name: "mitosis-pool/base@snap-new", Created: now.Add(-10 * time.Minute)},
+	}
+	mgr := branch.NewManager(z, newMockRuntime(), branch.ManagerConfig{PortRangeStart: 4001, PortRangeEnd: 4010, MaxBranches: 10})
+	lag := 0
+	sh := &mockSyncHandler{state: branch.SyncState{
+		Phase:                 branch.SyncPhaseReady,
+		LastSnapshotName:      "mitosis-pool/base@snap-old",
+		ReplicationRunning:    true,
+		ReplicationLagSeconds: &lag,
+		ReplicationCheckedAt:  now,
+	}}
+	ts := httptest.NewServer(api.NewRouter(
+		mgr,
+		"test-token",
+		api.WithSyncHandler(sh),
+		api.WithDiffConfig(api.DiffConfig{SnapshotIntervalMinutes: 30}),
+	))
+	defer ts.Close()
+
+	resp := doRequest(t, "GET", ts.URL+"/api/v1/status", "", "test-token")
+	defer resp.Body.Close()
+	var result map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		t.Fatal(err)
+	}
+	if result["last_snapshot_name"] != "mitosis-pool/base@snap-new" {
+		t.Fatalf("last_snapshot_name = %v", result["last_snapshot_name"])
+	}
+	if result["snapshot_stale"] != false {
+		t.Fatalf("snapshot_stale = %v, want false", result["snapshot_stale"])
 	}
 }
 

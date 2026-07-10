@@ -180,6 +180,7 @@ type mockZFS struct {
 	createSnapshotErr  error
 	pruneKeep          int
 	pruneCalled        bool
+	pruneErr           error
 }
 
 type stubSyncRunner struct {
@@ -229,7 +230,7 @@ func (m *mockZFS) CreateSnapshot(name string) (string, error) {
 func (m *mockZFS) PruneSnapshots(keep int) error {
 	m.pruneKeep = keep
 	m.pruneCalled = true
-	return nil
+	return m.pruneErr
 }
 
 func (m *mockZFS) ListSnapshots() ([]zfs.Snapshot, error)      { return nil, nil }
@@ -336,6 +337,19 @@ func TestTakeSnapshotV2_NoPruneOnError(t *testing.T) {
 
 	if mz.pruneCalled {
 		t.Error("PruneSnapshots should not be called when snapshot fails")
+	}
+}
+
+func TestTakeSnapshotV2ReturnsSuccessfulSnapshotWhenRetentionIsBlocked(t *testing.T) {
+	mz := &mockZFS{pruneErr: fmt.Errorf("snapshot has dependent clones")}
+	s := newSnapshotTestSyncer(mz)
+
+	result, err := s.TakeSnapshotV2()
+	if err != nil {
+		t.Fatalf("TakeSnapshotV2() error: %v", err)
+	}
+	if result == nil || result.Name == "" {
+		t.Fatalf("result = %#v, want successful snapshot", result)
 	}
 }
 

@@ -525,9 +525,9 @@ func (s *Syncer) TakeSnapshotV2() (*SnapshotResult, error) {
 		return nil, fmt.Errorf("resume replica SQL thread after snapshot %s: %w", name, startErr)
 	}
 
-	if err := s.ZFS.PruneSnapshots(5); err != nil {
-		return nil, fmt.Errorf("prune snapshots after %s: %w", name, err)
-	}
+	// Retention is best-effort: snapshots with live branch clones cannot be
+	// destroyed. A maintenance failure must not hide a successful new snapshot.
+	_ = s.ZFS.PruneSnapshots(5)
 
 	return &SnapshotResult{
 		Name:     name,

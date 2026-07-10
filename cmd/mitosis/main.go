@@ -222,6 +222,7 @@ func branchCmd() *cobra.Command {
 func branchCreateCmd() *cobra.Command {
 	var fromSnapshot string
 	var ttl string
+	var allowStale bool
 	cmd := &cobra.Command{
 		Use:   "create [name]",
 		Short: "Create a new database branch",
@@ -244,7 +245,10 @@ func branchCreateCmd() *cobra.Command {
 				name = fmt.Sprintf("branch-%04x", rand.Intn(0xFFFF))
 			}
 
-			b, err := c.CreateBranch(name, fromSnapshot, ttl)
+			b, err := c.CreateBranchWithOptions(name, fromSnapshot, client.CreateBranchOptions{
+				TTL:        ttl,
+				AllowStale: allowStale,
+			})
 			if err != nil {
 				return err
 			}
@@ -281,6 +285,7 @@ func branchCreateCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&fromSnapshot, "from", "", "create from specific snapshot")
 	cmd.Flags().StringVar(&ttl, "ttl", "", "set a TTL for the branch (for example: 24h); use 0 to exempt it from the default TTL")
+	cmd.Flags().BoolVar(&allowStale, "allow-stale", false, "allow creation from a snapshot outside the freshness policy")
 	return cmd
 }
 
