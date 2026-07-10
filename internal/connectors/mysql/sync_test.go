@@ -3,6 +3,7 @@ package mysql
 import (
 	"fmt"
 	"regexp"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,10 +16,10 @@ import (
 
 func TestParseReplicationPosition_AllFields(t *testing.T) {
 	status := map[string]string{
-		"Executed_Gtid_Set":    "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-77",
+		"Executed_Gtid_Set":     "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-77",
 		"Relay_Source_Log_File": "mysql-bin.000042",
-		"Exec_Source_Log_Pos":  "12345",
-		"Source_Log_File":      "mysql-bin.000041",
+		"Exec_Source_Log_Pos":   "12345",
+		"Source_Log_File":       "mysql-bin.000041",
 	}
 
 	pos := ParseReplicationPosition(status)
@@ -91,6 +92,86 @@ func TestParseReplicationPosition_EmptyMap(t *testing.T) {
 	}
 }
 
+func TestSyncerReplicationSQLUsesDedicatedCredentials(t *testing.T) {
+	s := &Syncer{Source: MySQLSource{
+		Endpoint: SourceEndpoint{Host: "staging.example.com", Port: 3306},
+		Dump: SourceCredentials{
+			User:     "mitosis_dump",
+			Password: "dump-secret",
+		},
+		Replication: SourceCredentials{
+			User:     "mitosis_repl",
+			Password: "replication-secret",
+		},
+	}}
+
+	sql := s.replicationSourceSQL("mysql-bin.000123", 456)
+	for _, want := range []string{"mitosis_repl", "replication-secret"} {
+		if !strings.Contains(sql, want) {
+			t.Errorf("replication SQL missing %q: %s", want, sql)
+		}
+	}
+	for _, forbidden := range []string{"mitosis_dump", "dump-secret"} {
+		if strings.Contains(sql, forbidden) {
+			t.Errorf("replication SQL contains dump credential %q: %s", forbidden, sql)
+		}
+	}
+}
+
+func TestSyncerRepairSQLReplacesCredentialsAndEnablesTLS(t *testing.T) {
+	s := &Syncer{Source: MySQLSource{
+		Endpoint: SourceEndpoint{Host: "staging.example.com", Port: 3306},
+		Dump: SourceCredentials{
+			User:     "mitosis_dump",
+			Password: "dump-secret",
+		},
+		Replication: SourceCredentials{
+			User:     "mitosis_repl",
+			Password: "replication-secret",
+		},
+	}}
+
+	sql := s.replicationRepairSQL(ReplicationStatus{
+		BinlogFile: "mysql-bin.000321",
+		BinlogPos:  98765,
+	})
+	for _, want := range []string{
+		"STOP REPLICA",
+		"SOURCE_USER = 'mitosis_repl'",
+		"SOURCE_PASSWORD = 'replication-secret'",
+		"SOURCE_SSL = 1",
+		"SOURCE_LOG_FILE = 'mysql-bin.000321'",
+		"SOURCE_LOG_POS = 98765",
+		"START REPLICA",
+	} {
+		if !strings.Contains(sql, want) {
+			t.Errorf("repair SQL missing %q: %s", want, sql)
+		}
+	}
+	for _, forbidden := range []string{"mitosis_dump", "dump-secret"} {
+		if strings.Contains(sql, forbidden) {
+			t.Errorf("repair SQL contains dump credential %q: %s", forbidden, sql)
+		}
+	}
+}
+
+func TestReplicationStatusSnapshotEligibility(t *testing.T) {
+	lag := 5
+	if err := (ReplicationStatus{Running: true, SecondsBehind: &lag}).SnapshotEligibility(120); err != nil {
+		t.Fatalf("healthy replication rejected: %v", err)
+	}
+	if err := (ReplicationStatus{Running: false, SecondsBehind: &lag}).SnapshotEligibility(120); err == nil {
+		t.Fatal("stopped replication was eligible")
+	}
+	if err := (ReplicationStatus{Running: true}).SnapshotEligibility(120); err == nil {
+		t.Fatal("unknown lag was eligible")
+	}
+	lag = 121
+	if err := (ReplicationStatus{Running: true, SecondsBehind: &lag}).SnapshotEligibility(120); err == nil {
+		t.Fatal("excessive lag was eligible")
+	}
+}
+
 // --- 6.5 Tests: Snapshot flow ---
 
 // mockZFS is a minimal ZFS mock for snapshot tests.
@@ -102,14 +183,15 @@ type mockZFS struct {
 }
 
 type stubSyncRunner struct {
-	initialSyncFn   func() error
+	initialSyncFn   func(bool) error
 	takeSnapshotFn  func() (*SnapshotResult, error)
 	startReplicaFn  func() error
+	replicaStatusFn func() (ReplicationStatus, error)
 }
 
-func (s *stubSyncRunner) InitialSync() error {
+func (s *stubSyncRunner) InitialSync(force bool) error {
 	if s.initialSyncFn != nil {
-		return s.initialSyncFn()
+		return s.initialSyncFn(force)
 	}
 	return nil
 }
@@ -128,6 +210,14 @@ func (s *stubSyncRunner) StartReplica() error {
 	return nil
 }
 
+func (s *stubSyncRunner) ReplicaStatus() (ReplicationStatus, error) {
+	if s.replicaStatusFn != nil {
+		return s.replicaStatusFn()
+	}
+	lag := 0
+	return ReplicationStatus{Running: true, SecondsBehind: &lag}, nil
+}
+
 func (m *mockZFS) CreateSnapshot(name string) (string, error) {
 	m.createSnapshotName = name
 	if m.createSnapshotErr != nil {
@@ -142,20 +232,29 @@ func (m *mockZFS) PruneSnapshots(keep int) error {
 	return nil
 }
 
-func (m *mockZFS) ListSnapshots() ([]zfs.Snapshot, error)       { return nil, nil }
-func (m *mockZFS) CreateBranch(string, string) (string, error)  { return "", nil }
-func (m *mockZFS) DestroyBranch(string) error                   { return nil }
-func (m *mockZFS) GetLatestSnapshot() (string, error)           { return "", nil }
-func (m *mockZFS) GetBranchDiskUsage(string) (uint64, error)    { return 0, nil }
-func (m *mockZFS) SetQuota(string, string) error                { return nil }
-func (m *mockZFS) ListBranchDatasets() ([]string, error)        { return nil, nil }
+func (m *mockZFS) ListSnapshots() ([]zfs.Snapshot, error)      { return nil, nil }
+func (m *mockZFS) CreateBranch(string, string) (string, error) { return "", nil }
+func (m *mockZFS) DestroyBranch(string) error                  { return nil }
+func (m *mockZFS) GetLatestSnapshot() (string, error)          { return "", nil }
+func (m *mockZFS) GetBranchDiskUsage(string) (uint64, error)   { return 0, nil }
+func (m *mockZFS) SetQuota(string, string) error               { return nil }
+func (m *mockZFS) ListBranchDatasets() ([]string, error)       { return nil, nil }
 func (m *mockZFS) GetDatasetCreationTime(string) (time.Time, error) {
 	return time.Now().Add(-10 * time.Minute), nil
 }
 
+func newSnapshotTestSyncer(mz zfs.Manager) *Syncer {
+	return &Syncer{
+		ZFS: mz,
+		ExecBaseSQL: func(string) error {
+			return nil
+		},
+	}
+}
+
 func TestTakeSnapshotV2_NameMatchesFormat(t *testing.T) {
 	mz := &mockZFS{}
-	s := &Syncer{ZFS: mz}
+	s := newSnapshotTestSyncer(mz)
 
 	result, err := s.TakeSnapshotV2()
 	if err != nil {
@@ -174,7 +273,7 @@ func TestTakeSnapshotV2_SQLThreadResumedOnZFSError(t *testing.T) {
 	// but StartSQLThread should have been called (we verify by checking
 	// the method doesn't panic and returns the right error).
 	mz := &mockZFS{createSnapshotErr: fmt.Errorf("zfs pool full")}
-	s := &Syncer{ZFS: mz}
+	s := newSnapshotTestSyncer(mz)
 
 	result, err := s.TakeSnapshotV2()
 	if err == nil {
@@ -188,9 +287,33 @@ func TestTakeSnapshotV2_SQLThreadResumedOnZFSError(t *testing.T) {
 	}
 }
 
+func TestTakeSnapshotV2DoesNotSnapshotWhenSQLThreadCannotStop(t *testing.T) {
+	mz := &mockZFS{}
+	s := &Syncer{
+		ZFS: mz,
+		ExecBaseSQL: func(sql string) error {
+			if strings.Contains(sql, "STOP REPLICA") {
+				return fmt.Errorf("replica thread did not stop")
+			}
+			return nil
+		},
+	}
+
+	result, err := s.TakeSnapshotV2()
+	if err == nil || !strings.Contains(err.Error(), "stop replica SQL thread") {
+		t.Fatalf("TakeSnapshotV2() error = %v", err)
+	}
+	if result != nil {
+		t.Fatalf("result = %#v, want nil", result)
+	}
+	if mz.createSnapshotName != "" {
+		t.Fatalf("CreateSnapshot called with %q after failed STOP REPLICA", mz.createSnapshotName)
+	}
+}
+
 func TestTakeSnapshotV2_PrunesSnapshots(t *testing.T) {
 	mz := &mockZFS{}
-	s := &Syncer{ZFS: mz}
+	s := newSnapshotTestSyncer(mz)
 
 	_, err := s.TakeSnapshotV2()
 	if err != nil {
@@ -207,7 +330,7 @@ func TestTakeSnapshotV2_PrunesSnapshots(t *testing.T) {
 
 func TestTakeSnapshotV2_NoPruneOnError(t *testing.T) {
 	mz := &mockZFS{createSnapshotErr: fmt.Errorf("zfs error")}
-	s := &Syncer{ZFS: mz}
+	s := newSnapshotTestSyncer(mz)
 
 	s.TakeSnapshotV2()
 
@@ -282,10 +405,13 @@ func TestSyncManager_SnapshotWhenNotReadyReturnsError(t *testing.T) {
 }
 
 func TestSyncManager_SnapshotWhenReady(t *testing.T) {
-	state := &branch.SyncState{Phase: branch.SyncPhaseReady}
-	mz := &mockZFS{}
-	syncer := &Syncer{ZFS: mz}
-	sm := NewSyncManager(syncer, state, func() error { return nil })
+	lag := 0
+	state := &branch.SyncState{
+		Phase:                 branch.SyncPhaseReady,
+		ReplicationRunning:    true,
+		ReplicationLagSeconds: &lag,
+	}
+	sm := NewSyncManager(&stubSyncRunner{}, state, func() error { return nil })
 
 	result, err := sm.Snapshot()
 	if err != nil {
@@ -293,6 +419,62 @@ func TestSyncManager_SnapshotWhenReady(t *testing.T) {
 	}
 	if result == nil {
 		t.Fatal("Snapshot() result should not be nil")
+	}
+}
+
+func TestSyncManagerSnapshotRejectsStoppedReplication(t *testing.T) {
+	state := &branch.SyncState{
+		Phase:                branch.SyncPhaseReady,
+		ReplicationRunning:   false,
+		ReplicationCheckedAt: time.Now(),
+	}
+	called := false
+	sm := NewSyncManager(&stubSyncRunner{
+		takeSnapshotFn: func() (*SnapshotResult, error) {
+			called = true
+			return &SnapshotResult{Name: "should-not-exist"}, nil
+		},
+		replicaStatusFn: func() (ReplicationStatus, error) {
+			return ReplicationStatus{Running: false}, nil
+		},
+	}, state, func() error { return nil })
+
+	_, err := sm.Snapshot()
+	if err == nil || !strings.Contains(err.Error(), "replication is not running") {
+		t.Fatalf("Snapshot() error = %v, want replication health error", err)
+	}
+	if called {
+		t.Fatal("TakeSnapshotV2 was called with stopped replication")
+	}
+}
+
+func TestSyncManager_SnapshotPersistsLatestSnapshot(t *testing.T) {
+	state := &branch.SyncState{
+		Phase:            branch.SyncPhaseReady,
+		LastSnapshotName: "mitosis-pool/base@snap-old",
+	}
+	persistCalls := 0
+	sm := NewSyncManager(&stubSyncRunner{
+		takeSnapshotFn: func() (*SnapshotResult, error) {
+			return &SnapshotResult{Name: "mitosis-pool/base@snap-20260710-120000"}, nil
+		},
+	}, state, func() error {
+		persistCalls++
+		return nil
+	})
+
+	result, err := sm.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot() error: %v", err)
+	}
+	if result.Name != "mitosis-pool/base@snap-20260710-120000" {
+		t.Fatalf("Snapshot() name = %q", result.Name)
+	}
+	if state.LastSnapshotName != result.Name {
+		t.Errorf("state.LastSnapshotName = %q, want %q", state.LastSnapshotName, result.Name)
+	}
+	if persistCalls != 2 {
+		t.Errorf("persist calls = %d, want 2 (replication refresh and snapshot)", persistCalls)
 	}
 }
 
@@ -349,20 +531,34 @@ func TestSyncManager_RepairRejectsDumpError(t *testing.T) {
 	}
 }
 
-func TestSyncManager_RepairRejectsReadyPhase(t *testing.T) {
+func TestSyncManager_RepairAllowsReadyPhase(t *testing.T) {
 	state := &branch.SyncState{Phase: branch.SyncPhaseReady}
-	sm := NewSyncManager(&Syncer{ZFS: &mockZFS{}}, state, func() error { return nil })
+	called := false
+	sm := NewSyncManager(&stubSyncRunner{
+		startReplicaFn: func() error {
+			called = true
+			return nil
+		},
+	}, state, func() error { return nil })
 
 	err := sm.Repair()
-	if err == nil {
-		t.Fatal("Repair() when ready: expected error, got nil")
+	if err != nil {
+		t.Fatalf("Repair() when ready: %v", err)
+	}
+	if !called {
+		t.Fatal("Repair() when ready did not reconfigure replication")
 	}
 }
 
 // --- 6.8 Tests: ShouldAutoSnapshot ---
 
 func TestShouldAutoSnapshot_TrueWhenReady(t *testing.T) {
-	state := &branch.SyncState{Phase: branch.SyncPhaseReady}
+	lag := 0
+	state := &branch.SyncState{
+		Phase:                 branch.SyncPhaseReady,
+		ReplicationRunning:    true,
+		ReplicationLagSeconds: &lag,
+	}
 	sm := NewSyncManager(&Syncer{ZFS: &mockZFS{}}, state, func() error { return nil })
 
 	if !sm.ShouldAutoSnapshot() {
@@ -421,7 +617,7 @@ func TestSyncManager_InitBackgroundReturnsImmediately(t *testing.T) {
 	release := make(chan struct{})
 
 	sm := NewSyncManager(&stubSyncRunner{
-		initialSyncFn: func() error {
+		initialSyncFn: func(bool) error {
 			close(started)
 			<-release
 			return nil
@@ -458,6 +654,24 @@ func TestSyncManager_InitBackgroundReturnsImmediately(t *testing.T) {
 	}
 
 	t.Fatalf("status.Phase = %q, want %q after background sync completes", sm.Status().Phase, branch.SyncPhaseReady)
+}
+
+func TestSyncManagerForwardsForceToInitialSync(t *testing.T) {
+	state := &branch.SyncState{Phase: branch.SyncPhaseReady}
+	forceReceived := false
+	sm := NewSyncManager(&stubSyncRunner{
+		initialSyncFn: func(force bool) error {
+			forceReceived = force
+			return nil
+		},
+	}, state, func() error { return nil })
+
+	if err := sm.Init(true, false); err != nil {
+		t.Fatalf("Init(true) error: %v", err)
+	}
+	if !forceReceived {
+		t.Fatal("InitialSync did not receive force=true")
+	}
 }
 
 func TestSyncManager_ConcurrentSnapshotReturnsConflict(t *testing.T) {
@@ -508,9 +722,7 @@ func TestSyncManager_ConcurrentRepairReturnsConflict(t *testing.T) {
 func TestSyncManager_SequentialOperationsSucceed(t *testing.T) {
 	// Verify that sequential operations don't get stuck.
 	state := &branch.SyncState{Phase: branch.SyncPhaseReady}
-	mz := &mockZFS{}
-	syncer := &Syncer{ZFS: mz}
-	sm := NewSyncManager(syncer, state, func() error { return nil })
+	sm := NewSyncManager(&stubSyncRunner{}, state, func() error { return nil })
 
 	var wg sync.WaitGroup
 	results := make([]error, 3)
@@ -560,5 +772,41 @@ func TestSyncManager_Status(t *testing.T) {
 	}
 	if !status.CompletedAt.Equal(state.CompletedAt) {
 		t.Error("Status().CompletedAt mismatch")
+	}
+}
+
+func TestSyncManagerRefreshReplicationPersistsStatus(t *testing.T) {
+	lag := 3
+	state := &branch.SyncState{Phase: branch.SyncPhaseReady}
+	persistCalls := 0
+	sm := NewSyncManager(&stubSyncRunner{
+		replicaStatusFn: func() (ReplicationStatus, error) {
+			return ReplicationStatus{
+				Running:       true,
+				SecondsBehind: &lag,
+				BinlogFile:    "mysql-bin.000123",
+				BinlogPos:     456,
+			}, nil
+		},
+	}, state, func() error {
+		persistCalls++
+		return nil
+	})
+
+	if err := sm.RefreshReplication(); err != nil {
+		t.Fatalf("RefreshReplication() error: %v", err)
+	}
+	status := sm.Status()
+	if !status.ReplicationRunning {
+		t.Error("ReplicationRunning = false, want true")
+	}
+	if status.ReplicationLagSeconds == nil || *status.ReplicationLagSeconds != 3 {
+		t.Errorf("ReplicationLagSeconds = %v, want 3", status.ReplicationLagSeconds)
+	}
+	if status.ReplicationCheckedAt.IsZero() {
+		t.Error("ReplicationCheckedAt is zero")
+	}
+	if persistCalls != 1 {
+		t.Errorf("persist calls = %d, want 1", persistCalls)
 	}
 }

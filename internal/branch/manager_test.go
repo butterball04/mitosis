@@ -3,6 +3,7 @@ package branch_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ type mockZFS struct {
 	branchDatasets []string
 	quotas         map[string]string
 	creationTimes  map[string]time.Time // branchName -> creation time
+	destroyErr     error
 }
 
 func newMockZFS() *mockZFS {
@@ -48,6 +50,9 @@ func (m *mockZFS) CreateBranch(snapshotName string, branchName string) (string, 
 }
 
 func (m *mockZFS) DestroyBranch(branchName string) error {
+	if m.destroyErr != nil {
+		return m.destroyErr
+	}
 	if _, ok := m.branches[branchName]; !ok {
 		return fmt.Errorf("dataset not found: %s", branchName)
 	}
@@ -91,6 +96,7 @@ func (m *mockZFS) GetDatasetCreationTime(branchName string) (time.Time, error) {
 type mockRuntime struct {
 	running   map[string]bool
 	passwords map[string]string // branchName -> last password passed
+	deleteErr error
 }
 
 func newMockRuntime() *mockRuntime {
@@ -107,6 +113,9 @@ func (m *mockRuntime) CreateBranch(_ context.Context, req connector.CreateBranch
 }
 
 func (m *mockRuntime) DeleteBranch(_ context.Context, branchName string) error {
+	if m.deleteErr != nil {
+		return m.deleteErr
+	}
 	delete(m.running, branchName)
 	return nil
 }
@@ -249,6 +258,27 @@ func TestDeleteNonexistentBranch(t *testing.T) {
 	err := mgr.Delete("nonexistent")
 	if err != nil {
 		t.Fatalf("Delete() expected nil for nonexistent branch, got %v", err)
+	}
+}
+
+func TestDeleteBranchPreservesStateWhenRuntimeDeleteFails(t *testing.T) {
+	z := newMockZFS()
+	m := newMockRuntime()
+	mgr := newTestManager(z, m)
+	if _, err := mgr.Create("feat-delete-retry", ""); err != nil {
+		t.Fatalf("Create() error: %v", err)
+	}
+	m.deleteErr = fmt.Errorf("docker unavailable")
+
+	err := mgr.Delete("feat-delete-retry")
+	if err == nil || !strings.Contains(err.Error(), "docker unavailable") {
+		t.Fatalf("Delete() error = %v, want runtime cleanup error", err)
+	}
+	if _, getErr := mgr.Get("feat-delete-retry"); getErr != nil {
+		t.Fatalf("branch state was removed after failed delete: %v", getErr)
+	}
+	if _, exists := z.branches["feat-delete-retry"]; !exists {
+		t.Fatal("ZFS dataset was destroyed after runtime delete failed")
 	}
 }
 
@@ -438,6 +468,40 @@ func TestRunPolicySweepDeletesExpiredBranch(t *testing.T) {
 
 	if _, err := mgr.Get("dev-expired"); err == nil {
 		t.Fatal("expired branch should be deleted by policy sweep")
+	}
+}
+
+func TestRunPolicySweepDoesNotSuspendBranchWithProxiedConnection(t *testing.T) {
+	z := newMockZFS()
+	m := newMockRuntime()
+	mgr := branch.NewManager(z, m, branch.ManagerConfig{
+		PortRangeStart:     4001,
+		PortRangeEnd:       4010,
+		MaxBranches:        10,
+		DefaultZFSQuota:    "10G",
+		IdleTimeoutMinutes: 1,
+	})
+	b, err := mgr.Create("active-agent", "")
+	if err != nil {
+		t.Fatalf("Create() error: %v", err)
+	}
+	b.LastActivity = time.Now().Add(-10 * time.Minute)
+	mgr.SetActiveConnectionCounter(func(name string) int64 {
+		if name == "active-agent" {
+			return 1
+		}
+		return 0
+	})
+
+	if err := mgr.RunPolicySweep(); err != nil {
+		t.Fatalf("RunPolicySweep() error: %v", err)
+	}
+	got, err := mgr.Get("active-agent")
+	if err != nil {
+		t.Fatalf("Get() error: %v", err)
+	}
+	if got.ActualStatus != "running" {
+		t.Fatalf("ActualStatus = %q, want running", got.ActualStatus)
 	}
 }
 

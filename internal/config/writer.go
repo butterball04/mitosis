@@ -76,8 +76,14 @@ connect:
   host: ""
   tunnel:
     enabled: false
+    transport: "ssh"
     ssh_user: ""
     ssh_host: ""
+    identity_file: ""
+    instance_id: ""
+    aws_region: ""
+    aws_profile: ""
+    remote_host: "127.0.0.1"
     local_host: "127.0.0.1"
 `
 

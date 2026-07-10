@@ -81,10 +81,10 @@ func TestCanRepair_RejectsDumpAndLoadErrors(t *testing.T) {
 	}
 }
 
-func TestCanRepair_RejectsNonErrorPhase(t *testing.T) {
+func TestCanRepair_AllowsReadyForExplicitReconfiguration(t *testing.T) {
 	s := branch.SyncState{Phase: branch.SyncPhaseReady}
-	if err := s.CanRepair(); err == nil {
-		t.Error("CanRepair() when phase=ready: expected error, got nil")
+	if err := s.CanRepair(); err != nil {
+		t.Errorf("CanRepair() when phase=ready: %v", err)
 	}
 }
 
@@ -92,8 +92,8 @@ func TestCanRepair_RejectsNonErrorPhase(t *testing.T) {
 
 func TestBranchCredentialsExcludedFromRegularJSON(t *testing.T) {
 	b := branch.Branch{
-		Name:         "test-branch",
-		Port:         4001,
+		Name: "test-branch",
+		Port: 4001,
 		Credentials: branch.BranchCredentials{
 			Username:  "branch_user",
 			Password:  "secret123",

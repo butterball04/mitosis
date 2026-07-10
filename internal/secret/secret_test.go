@@ -2,6 +2,7 @@ package secret_test
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/butterball04/mitosis/internal/secret"
@@ -26,6 +27,24 @@ func TestResolve_EnvVar(t *testing.T) {
 	}
 }
 
+func TestResolve_File(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(path, []byte("file-secret\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	value, warnings, err := (secret.SecretRef{File: path}).Resolve()
+	if err != nil {
+		t.Fatalf("Resolve() error: %v", err)
+	}
+	if value != "file-secret" {
+		t.Fatalf("value = %q, want file-secret", value)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("warnings = %v, want none", warnings)
+	}
+}
+
 func TestResolve_InlineValue(t *testing.T) {
 	ref := secret.SecretRef{Value: "plaintext-secret"}
 	val, warnings, err := ref.Resolve()
@@ -38,7 +57,7 @@ func TestResolve_InlineValue(t *testing.T) {
 	if len(warnings) != 1 {
 		t.Fatalf("expected 1 warning, got %d", len(warnings))
 	}
-	expected := "inline value used for secret; consider using env var reference"
+	expected := "inline value used for secret; consider using env, file, or aws_ssm reference"
 	if warnings[0] != expected {
 		t.Fatalf("expected warning %q, got %q", expected, warnings[0])
 	}
@@ -65,7 +84,7 @@ func TestResolve_BothSourcesSet(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error when both Value and Env are set, got nil")
 	}
-	expectedMsg := "secret: exactly one of value or env must be set, not both"
+	expectedMsg := "secret: exactly one of value, env, file, or aws_ssm must be set"
 	if err.Error() != expectedMsg {
 		t.Fatalf("expected error %q, got %q", expectedMsg, err.Error())
 	}
@@ -77,7 +96,7 @@ func TestResolve_NeitherSourceSet(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error when neither Value nor Env is set, got nil")
 	}
-	expectedMsg := "secret: exactly one of value or env must be set"
+	expectedMsg := "secret: exactly one of value, env, file, or aws_ssm must be set"
 	if err.Error() != expectedMsg {
 		t.Fatalf("expected error %q, got %q", expectedMsg, err.Error())
 	}

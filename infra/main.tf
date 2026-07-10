@@ -30,40 +30,37 @@ resource "aws_security_group" "mitosis" {
   description = "Security group for mitosis branch host"
   vpc_id      = var.vpc_id
 
-  # SSH (temporary, for deployment/testing)
-  ingress {
-    description = "SSH"
-    from_port   = 22
-    to_port     = 22
-    protocol    = "tcp"
-    cidr_blocks = var.ssh_cidrs
+  dynamic "ingress" {
+    for_each = length(var.ssh_cidrs) > 0 ? [1] : []
+    content {
+      description = "Optional SSH break-glass access"
+      from_port   = 22
+      to_port     = 22
+      protocol    = "tcp"
+      cidr_blocks = var.ssh_cidrs
+    }
   }
 
-  # Mitosis REST API
-  ingress {
-    description = "Mitosis API"
-    from_port   = 8400
-    to_port     = 8400
-    protocol    = "tcp"
-    cidr_blocks = var.allowed_cidrs
+  dynamic "ingress" {
+    for_each = length(var.allowed_cidrs) > 0 ? [1] : []
+    content {
+      description = "Optional direct Mitosis API access"
+      from_port   = 8400
+      to_port     = 8400
+      protocol    = "tcp"
+      cidr_blocks = var.allowed_cidrs
+    }
   }
 
-  # Branch MySQL ports
-  ingress {
-    description = "Branch MySQL ports"
-    from_port   = 4001
-    to_port     = 4050
-    protocol    = "tcp"
-    cidr_blocks = var.allowed_cidrs
-  }
-
-  # Base replica MySQL (for RDS replication)
-  ingress {
-    description = "Base replica MySQL"
-    from_port   = 3307
-    to_port     = 3307
-    protocol    = "tcp"
-    cidr_blocks = [data.aws_vpc.staging.cidr_block]
+  dynamic "ingress" {
+    for_each = length(var.allowed_cidrs) > 0 ? [1] : []
+    content {
+      description = "Optional direct branch MySQL access"
+      from_port   = 4001
+      to_port     = 4050
+      protocol    = "tcp"
+      cidr_blocks = var.allowed_cidrs
+    }
   }
 
   egress {
@@ -79,12 +76,50 @@ resource "aws_security_group" "mitosis" {
   }
 }
 
+resource "aws_security_group_rule" "source_mysql_from_mitosis" {
+  count                    = var.source_security_group_id == null ? 0 : 1
+  type                     = "ingress"
+  description              = "MySQL from Mitosis branch host"
+  from_port                = var.source_port
+  to_port                  = var.source_port
+  protocol                 = "tcp"
+  security_group_id        = var.source_security_group_id
+  source_security_group_id = aws_security_group.mitosis.id
+}
+
+# --- Systems Manager access ---
+
+resource "aws_iam_role" "mitosis" {
+  name_prefix = "mitosis-branch-host-"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Principal = {
+        Service = "ec2.amazonaws.com"
+      }
+      Action = "sts:AssumeRole"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "ssm" {
+  role       = aws_iam_role.mitosis.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+
+resource "aws_iam_instance_profile" "mitosis" {
+  name_prefix = "mitosis-branch-host-"
+  role        = aws_iam_role.mitosis.name
+}
+
 # --- EC2 Instance ---
 
 resource "aws_instance" "mitosis" {
   ami                    = var.ami_id
   instance_type          = var.instance_type
   key_name               = var.key_name
+  iam_instance_profile   = aws_iam_instance_profile.mitosis.name
   subnet_id              = var.subnet_id
   vpc_security_group_ids = [aws_security_group.mitosis.id]
 
@@ -97,7 +132,8 @@ resource "aws_instance" "mitosis" {
   }
 
   user_data = templatefile("${path.module}/user-data.sh", {
-    ebs_device = var.ebs_device
+    ebs_device      = var.ebs_device
+    mitosis_version = var.mitosis_version
   })
 
   tags = {

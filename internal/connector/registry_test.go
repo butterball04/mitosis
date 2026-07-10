@@ -14,9 +14,11 @@ type stubConnector struct {
 	displayName string
 }
 
-func (s *stubConnector) Type() connector.Type                                              { return s.typ }
-func (s *stubConnector) DisplayName() string                                               { return s.displayName }
-func (s *stubConnector) ValidateServerConfig(_ context.Context, _ *config.ServerConfig) error { return nil }
+func (s *stubConnector) Type() connector.Type { return s.typ }
+func (s *stubConnector) DisplayName() string  { return s.displayName }
+func (s *stubConnector) ValidateServerConfig(_ context.Context, _ *config.ServerConfig) error {
+	return nil
+}
 
 func TestRegistry_RegisterAndGet(t *testing.T) {
 	reg := connector.NewRegistry()

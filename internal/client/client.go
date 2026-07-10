@@ -41,6 +41,8 @@ type BranchInfo struct {
 	Host                string  `json:"host"`
 	Port                float64 `json:"port"`
 	User                string  `json:"user"`
+	Username            string  `json:"username,omitempty"`
+	Password            string  `json:"password,omitempty"`
 	Status              string  `json:"status"`
 	DSN                 string  `json:"dsn,omitempty"`
 	ConnectionString    string  `json:"connection_string"`

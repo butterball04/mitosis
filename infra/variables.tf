@@ -26,13 +26,27 @@ variable "instance_type" {
 }
 
 variable "key_name" {
-  description = "SSH key pair name"
+  description = "Optional SSH key pair name; SSM is the default access path"
   type        = string
+  default     = null
 }
 
 variable "allowed_cidrs" {
-  description = "CIDRs allowed to access SSH, API, and branch ports"
+  description = "Optional CIDRs allowed to access the API and branch ports directly"
   type        = list(string)
+  default     = []
+}
+
+variable "source_security_group_id" {
+  description = "Optional RDS/Aurora security group that should accept MySQL from Mitosis"
+  type        = string
+  default     = null
+}
+
+variable "source_port" {
+  description = "Source MySQL port"
+  type        = number
+  default     = 3306
 }
 
 variable "associate_public_ip" {
@@ -60,7 +74,7 @@ variable "ebs_device" {
 }
 
 variable "mitosis_version" {
-  description = "Version tag to install on the host after SSH (default: latest)"
+  description = "Version tag installed during boot (default: latest)"
   type        = string
   default     = "latest"
 }

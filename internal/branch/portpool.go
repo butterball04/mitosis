@@ -21,11 +21,11 @@ func defaultPortChecker(port int) bool {
 }
 
 type PortPool struct {
-	start    int
-	end      int
-	used     map[int]bool
-	mu       sync.Mutex
-	checker  PortChecker
+	start   int
+	end     int
+	used    map[int]bool
+	mu      sync.Mutex
+	checker PortChecker
 }
 
 func NewPortPool(start, end int) *PortPool {

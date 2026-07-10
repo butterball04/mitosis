@@ -32,10 +32,10 @@ func (f *fakeRunner) Exec(_ context.Context, target string, sql string) error {
 func TestSchemaDiffDetectsAddedColumnAndIndex(t *testing.T) {
 	runner := &fakeRunner{
 		queries: map[string]string{
-			"mysql://root:branch-pass@127.0.0.1:4001::" + listTablesSQL: "app\tusers",
-			"mysql://root:@127.0.0.1:3307::" + listTablesSQL:          "app\tusers",
+			"mysql://root:branch-pass@127.0.0.1:4001::" + listTablesSQL:                "app\tusers",
+			"mysql://root:@127.0.0.1:3307::" + listTablesSQL:                           "app\tusers",
 			"mysql://root:branch-pass@127.0.0.1:4001::SHOW CREATE TABLE `app`.`users`": "users\tCREATE TABLE `users` (\n  `id` bigint NOT NULL,\n  `email_verified` tinyint(1) DEFAULT 0,\n  PRIMARY KEY (`id`),\n  KEY `idx_email_verified` (`email_verified`)\n) ENGINE=InnoDB",
-			"mysql://root:@127.0.0.1:3307::SHOW CREATE TABLE `app`.`users`":              "users\tCREATE TABLE `users` (\n  `id` bigint NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB",
+			"mysql://root:@127.0.0.1:3307::SHOW CREATE TABLE `app`.`users`":            "users\tCREATE TABLE `users` (\n  `id` bigint NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB",
 		},
 	}
 
@@ -65,14 +65,14 @@ func TestSchemaDiffReturnsEmptyWhenIdentical(t *testing.T) {
 	createStmt := "users\tCREATE TABLE `users` (\n  `id` bigint NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB"
 	runner := &fakeRunner{
 		queries: map[string]string{
-			"branch::" + listTablesSQL:                        "app\tusers",
-			"base::" + listTablesSQL:                          "app\tusers",
-			"branch::SHOW CREATE TABLE `app`.`users`":         createStmt,
-			"base::SHOW CREATE TABLE `app`.`users`":           createStmt,
-			"branch::" + tableStatsSQL:                        "app\tusers\t10\t1024",
-			"base::" + tableStatsSQL:                          "app\tusers\t10\t1024",
-			"branch::CHECKSUM TABLE `app`.`users`":            "app.users\t123",
-			"base::CHECKSUM TABLE `app`.`users`":              "app.users\t123",
+			"branch::" + listTablesSQL:                "app\tusers",
+			"base::" + listTablesSQL:                  "app\tusers",
+			"branch::SHOW CREATE TABLE `app`.`users`": createStmt,
+			"base::SHOW CREATE TABLE `app`.`users`":   createStmt,
+			"branch::" + tableStatsSQL:                "app\tusers\t10\t1024",
+			"base::" + tableStatsSQL:                  "app\tusers\t10\t1024",
+			"branch::CHECKSUM TABLE `app`.`users`":    "app.users\t123",
+			"base::CHECKSUM TABLE `app`.`users`":      "app.users\t123",
 		},
 	}
 
@@ -97,12 +97,12 @@ func TestSchemaDiffReturnsEmptyWhenIdentical(t *testing.T) {
 func TestRowDeltasDetectInsertDeleteAndChecksumUpdates(t *testing.T) {
 	runner := &fakeRunner{
 		queries: map[string]string{
-			"branch::" + tableStatsSQL:             "app\tusers\t12\t1024\napp\torders\t8\t2048\napp\tsessions\t20\t1024",
-			"base::" + tableStatsSQL:               "app\tusers\t10\t1024\napp\torders\t10\t2048\napp\tsessions\t20\t1024",
-			"branch::CHECKSUM TABLE `app`.`users`": "app.users\t100",
-			"base::CHECKSUM TABLE `app`.`users`":   "app.users\t90",
-			"branch::CHECKSUM TABLE `app`.`orders`": "app.orders\t80",
-			"base::CHECKSUM TABLE `app`.`orders`":   "app.orders\t80",
+			"branch::" + tableStatsSQL:                "app\tusers\t12\t1024\napp\torders\t8\t2048\napp\tsessions\t20\t1024",
+			"base::" + tableStatsSQL:                  "app\tusers\t10\t1024\napp\torders\t10\t2048\napp\tsessions\t20\t1024",
+			"branch::CHECKSUM TABLE `app`.`users`":    "app.users\t100",
+			"base::CHECKSUM TABLE `app`.`users`":      "app.users\t90",
+			"branch::CHECKSUM TABLE `app`.`orders`":   "app.orders\t80",
+			"base::CHECKSUM TABLE `app`.`orders`":     "app.orders\t80",
 			"branch::CHECKSUM TABLE `app`.`sessions`": "app.sessions\t77",
 			"base::CHECKSUM TABLE `app`.`sessions`":   "app.sessions\t70",
 		},

@@ -12,13 +12,16 @@ type ReplicationStatus = mysqlconn.ReplicationStatus
 type DumpConfig = mysqlconn.DumpConfig
 type LoadConfig = mysqlconn.LoadConfig
 type ReplicationConfig = mysqlconn.ReplicationConfig
+type SourceEndpoint = mysqlconn.SourceEndpoint
+type SourceCredentials = mysqlconn.SourceCredentials
+type MySQLSource = mysqlconn.MySQLSource
 type Syncer = mysqlconn.Syncer
 
 // Function re-exports.
 var (
-	MydumperArgs              = mysqlconn.MydumperArgs
-	MyloaderArgs              = mysqlconn.MyloaderArgs
-	ParseMydumperMetadata     = mysqlconn.ParseMydumperMetadata
+	MydumperArgs               = mysqlconn.MydumperArgs
+	MyloaderArgs               = mysqlconn.MyloaderArgs
+	ParseMydumperMetadata      = mysqlconn.ParseMydumperMetadata
 	ChangeReplicationSourceSQL = mysqlconn.ChangeReplicationSourceSQL
-	ParseReplicaStatus        = mysqlconn.ParseReplicaStatus
+	ParseReplicaStatus         = mysqlconn.ParseReplicaStatus
 )

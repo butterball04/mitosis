@@ -1,68 +1,38 @@
 # Cutting a Release
 
-Releases are fully automated. Push a version tag to `butterball04/mitosis` and GitHub Actions handles the rest.
+Tagged releases are built by GitHub Actions and published as public GitHub
+Release assets. GoReleaser also updates the Homebrew tap when the optional
+`HOMEBREW_TAP_GITHUB_TOKEN` repository secret is configured.
 
-## Prerequisites (one-time setup)
-
-Before the first release, three GitHub Actions secrets must exist on the `butterball04/mitosis` repo:
-
-| Secret | Source |
-|---|---|
-| `AWS_ACCESS_KEY_ID` | IAM user `mitosis-releaser` in AWS account `384360043582` |
-| `AWS_SECRET_ACCESS_KEY` | Same |
-| `HOMEBREW_TAP_GITHUB_TOKEN` | Fine-grained PAT on the `butterball04` GitHub user, scoped to `butterball04/homebrew-tap` with Contents: Read and write |
-
-If you have lost any of these, regenerate from the source (AWS console, GitHub settings) and update the secret.
-
-## Cutting a release
+## Release candidate gate
 
 ```bash
-# On main, ensure tests pass locally
-go test ./...
-
-# Tag the new version (semver)
-git tag v0.1.0
-git push origin v0.1.0
-```
-
-That's it. GitHub Actions runs in ~3 minutes and produces:
-
-1. Four binaries (darwin/linux × amd64/arm64) uploaded to `s3://mitosis-releases/v0.1.0/`
-2. `checksums.txt` uploaded alongside
-3. `Formula/mitosis.rb` in `butterball04/homebrew-tap` bumped to the new version and committed
-
-Colleagues pick up the release with `brew upgrade mitosis`.
-
-## Watching the release
-
-```bash
-gh run watch  # or visit the Actions tab on GitHub
-```
-
-Typical failures and fixes:
-
-| Symptom | Likely cause | Fix |
-|---|---|---|
-| `AccessDenied` uploading to S3 | Access key rotated or IAM policy changed | Re-issue key for `mitosis-releaser`, update `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` |
-| `403` pushing to homebrew-tap | PAT expired | Create a new fine-grained PAT, update `HOMEBREW_TAP_GITHUB_TOKEN` |
-| `goreleaser` config error | Breaking change in GoReleaser v3+ | Pin GoReleaser version in `.github/workflows/release.yml` |
-
-## Verifying a release locally
-
-Before pushing the tag, run a snapshot build to catch config errors:
-
-```bash
+./scripts/release-gate.sh
 goreleaser release --snapshot --clean --skip=publish
 ```
 
-This produces everything in `dist/` without uploading anywhere. Inspect the generated `dist/homebrew/Formula/mitosis.rb` and the built tarballs.
+Inspect the four macOS/Linux amd64/arm64 archives and `checksums.txt` under
+`dist/`. Test `scripts/install.sh` against a prerelease or fork before tagging.
 
-## Rolling back
+## Publish
 
-S3 versioning is enabled, so overwritten objects are recoverable. To fully revert a release:
+```bash
+git tag v0.3.0
+git push origin v0.3.0
+```
 
-1. Delete the tap formula commit (`git revert` on `butterball04/homebrew-tap`)
-2. Optionally delete the S3 prefix `v<version>/` (binaries remain inaccessible via Homebrew once the formula is reverted anyway)
-3. Cut a new patch release with the fix
+The release workflow runs the same gate, creates the GitHub Release, uploads
+the signed-by-checksum archives, and updates Homebrew. Never move or recreate a
+published tag; issue a patch release instead.
 
-Never delete a tag once pushed — re-tagging with the same name breaks `brew upgrade` for anyone who installed the original.
+## Verify
+
+```bash
+VERSION=v0.3.0 INSTALL_DIR="$HOME/.local/bin" \
+  sh scripts/install.sh
+$HOME/.local/bin/mitosis version
+```
+
+If Homebrew publication fails, the GitHub Release remains usable. Repair the
+tap token or formula and rerun only after confirming no release artifact would
+be overwritten.

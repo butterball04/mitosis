@@ -29,10 +29,16 @@ type ConnectConfig struct {
 
 // TunnelConfig controls SSH tunnel behavior for reaching branch ports.
 type TunnelConfig struct {
-	Enabled   bool   `yaml:"enabled"`
-	SSHUser   string `yaml:"ssh_user"`
-	SSHHost   string `yaml:"ssh_host"`
-	LocalHost string `yaml:"local_host"`
+	Enabled      bool   `yaml:"enabled"`
+	Transport    string `yaml:"transport"`
+	SSHUser      string `yaml:"ssh_user"`
+	SSHHost      string `yaml:"ssh_host"`
+	IdentityFile string `yaml:"identity_file"`
+	InstanceID   string `yaml:"instance_id"`
+	AWSRegion    string `yaml:"aws_region"`
+	AWSProfile   string `yaml:"aws_profile"`
+	RemoteHost   string `yaml:"remote_host"`
+	LocalHost    string `yaml:"local_host"`
 }
 
 // LoadClientConfig reads a YAML file into a ClientConfig and applies defaults.
@@ -53,7 +59,13 @@ func LoadClientConfig(path string) (*ClientConfig, error) {
 }
 
 func applyClientDefaults(cfg *ClientConfig) {
+	if cfg.Connect.Tunnel.Transport == "" {
+		cfg.Connect.Tunnel.Transport = "ssh"
+	}
 	if cfg.Connect.Tunnel.LocalHost == "" {
 		cfg.Connect.Tunnel.LocalHost = "127.0.0.1"
+	}
+	if cfg.Connect.Tunnel.RemoteHost == "" {
+		cfg.Connect.Tunnel.RemoteHost = "127.0.0.1"
 	}
 }

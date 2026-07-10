@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/butterball04/mitosis/internal/api"
-	"github.com/butterball04/mitosis/internal/auth"
 	"github.com/butterball04/mitosis/internal/branch"
 	"github.com/butterball04/mitosis/internal/config"
 	mysqlconn "github.com/butterball04/mitosis/internal/connectors/mysql"
@@ -105,9 +104,15 @@ func runDaemon() error {
 			log.Warn().Msg(w)
 		}
 
-		token, _, err := serverCfg.API.Token.Resolve()
+		if serverCfg.API.Token.IsEmpty() {
+			return fmt.Errorf("api.token is required; configure an env, file, or aws_ssm secret reference")
+		}
+		token, tokenWarnings, err := serverCfg.API.Token.Resolve()
 		if err != nil {
-			log.Warn().Err(err).Msg("could not resolve API token")
+			return fmt.Errorf("resolve API token: %w", err)
+		}
+		for _, warning := range tokenWarnings {
+			log.Warn().Msg(warning)
 		}
 
 		listen = serverCfg.API.Listen
@@ -184,15 +189,9 @@ func runDaemon() error {
 		log.Info().Str("config", v0Path).Msg("v0 config loaded (v1 config not found)")
 	}
 
-	// Bearer token auto-generation: if token resolves to empty, generate one
+	// Refuse to start without durable authentication material.
 	if apiToken == "" {
-		generated, err := auth.GenerateToken()
-		if err != nil {
-			return fmt.Errorf("auto-generate API token: %w", err)
-		}
-		apiToken = generated
-		log.Warn().Str("token", apiToken).
-			Msg("no API token configured; auto-generated token (set MITOSIS_API_TOKEN to persist)")
+		return fmt.Errorf("API token resolved to an empty value")
 	}
 
 	// Initialize ZFS manager
@@ -243,30 +242,52 @@ func runDaemon() error {
 	}
 
 	// Create SyncManager if source config is available
+	var snapshotter autoSnapshotter
+	var replicationMonitor replicationRefresher
 	var routerOpts []api.RouterOption
 	if serverCfg != nil && serverCfg.Source.Host != "" {
-		dumpPass, _, _ := serverCfg.Source.DumpPassword.Resolve()
-		replPass, _, _ := serverCfg.Source.ReplicationPassword.Resolve()
+		dumpPass, dumpWarnings, err := serverCfg.Source.DumpPassword.Resolve()
+		if err != nil {
+			return fmt.Errorf("resolve source dump password: %w", err)
+		}
+		for _, warning := range dumpWarnings {
+			log.Warn().Msg(warning)
+		}
+		replPass, replWarnings, err := serverCfg.Source.ReplicationPassword.Resolve()
+		if err != nil {
+			return fmt.Errorf("resolve source replication password: %w", err)
+		}
+		for _, warning := range replWarnings {
+			log.Warn().Msg(warning)
+		}
 
 		syncer := &mysqlconn.Syncer{
-			Source: config.SourceConfig{
-				Host:     serverCfg.Source.Host,
-				Port:     serverCfg.Source.Port,
-				User:     serverCfg.Source.DumpUser,
-				Password: dumpPass,
+			Source: mysqlconn.MySQLSource{
+				Endpoint: mysqlconn.SourceEndpoint{
+					Host: serverCfg.Source.Host,
+					Port: serverCfg.Source.Port,
+				},
+				Dump: mysqlconn.SourceCredentials{
+					User:     serverCfg.Source.DumpUser,
+					Password: dumpPass,
+				},
+				Replication: mysqlconn.SourceCredentials{
+					User:     serverCfg.Source.ReplicationUser,
+					Password: replPass,
+				},
 			},
 			ZFS:     zfsMgr,
 			MySQL:   mysqlEngine,
 			DumpDir: "/mitosis/dump",
 			Workers: serverCfg.Sync.Parallelism,
 		}
-		_ = replPass // used for replication config, not for the syncer constructor
-
 		syncMgr := mysqlconn.NewSyncManager(
 			syncer,
 			branchMgr.SyncStatePtr(),
 			branchMgr.PersistState,
 		)
+		snapshotter = syncMgr
+		replicationMonitor = syncMgr
 		adapter := &mysqlconn.SyncHandlerAdapter{SM: syncMgr}
 		routerOpts = append(routerOpts, api.WithSyncHandler(adapter))
 		log.Info().Msg("sync manager initialized")
@@ -297,6 +318,7 @@ func runDaemon() error {
 			MaxConnections: proxyMaxConns,
 			RoutingMode:    proxyRoutingMode,
 		}, proxy.NewManagerResolver(branchMgr))
+		branchMgr.SetActiveConnectionCounter(tcpProxy.ActiveConnectionsForBranch)
 		routerOpts = append(routerOpts, api.WithProxyStatus(api.ProxyStatus{
 			Enabled:     true,
 			Listen:      proxyListen,
@@ -322,10 +344,7 @@ func runDaemon() error {
 
 	// Start REST API
 	router := api.NewRouter(branchMgr, apiToken, routerOpts...)
-	server := &http.Server{
-		Addr:    listen,
-		Handler: router,
-	}
+	server := newAPIServer(listen, router)
 
 	// Resolve TLS cert file paths
 	certFile, keyFile := resolveTLSPaths(tlsMode, tlsCertFile, tlsKeyFile, dataDir, filepath.Dir(path))
@@ -360,21 +379,20 @@ func runDaemon() error {
 	go branchMgr.MonitorIdle(ctx)
 	log.Info().Int("timeout_min", idleTimeoutMinutes).Msg("idle monitor started")
 
-	// Start snapshot scheduler
-	go func() {
+	if replicationMonitor != nil {
+		replicationTicker := time.NewTicker(15 * time.Second)
+		defer replicationTicker.Stop()
+		go runReplicationMonitor(ctx, replicationTicker.C, replicationMonitor)
+		log.Info().Dur("interval", 15*time.Second).Msg("replication monitor started")
+	}
+
+	// Start snapshot scheduler when source sync is configured.
+	if snapshotter != nil {
 		ticker := time.NewTicker(time.Duration(snapIntervalMin) * time.Minute)
 		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				log.Info().Msg("scheduled snapshot triggered")
-				// TODO: call syncer.TakeSnapshot() once sync module is wired
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
-	log.Info().Int("interval_min", snapIntervalMin).Msg("snapshot scheduler started")
+		go runSnapshotScheduler(ctx, ticker.C, snapshotter)
+		log.Info().Int("interval_min", snapIntervalMin).Msg("snapshot scheduler started")
+	}
 
 	// Graceful shutdown
 	go func() {

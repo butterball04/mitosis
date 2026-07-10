@@ -471,6 +471,9 @@ func TestProxyEnforcesMaxConnections(t *testing.T) {
 	if response1[4] != 0x00 {
 		t.Fatalf("first connection should succeed, got %v", response1)
 	}
+	if got := proxy.ActiveConnectionsForBranch("dev-one"); got != 1 {
+		t.Fatalf("branch active connections = %d, want 1", got)
+	}
 
 	conn2, err := net.Dial("tcp", proxy.Addr().String())
 	if err != nil {
