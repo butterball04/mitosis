@@ -7,11 +7,11 @@ mitosis is a Go CLI and daemon that turns a synced MySQL base dataset into fast,
 Via the [public Homebrew tap](https://github.com/butterball04/homebrew-tap):
 
 ```bash
-brew tap butterball04/tap
-brew install mitosis
+brew install --cask butterball04/tap/mitosis
 ```
 
-This works on macOS (Intel and Apple Silicon) and Linux (amd64 and arm64) via Linuxbrew.
+The cask supports macOS on Intel and Apple Silicon. Linux users can use the
+checksum-verified installer or build from source below.
 
 <details>
 <summary>Alternatives</summary>
@@ -139,12 +139,12 @@ GitHub Actions (`.github/workflows/release.yml`) then runs [GoReleaser](https://
 
 1. Cross-compiles the binary for macOS and Linux on amd64 and arm64.
 2. Publishes tarballs + `checksums.txt` on the public GitHub Release.
-3. Rewrites `Formula/mitosis.rb` in [butterball04/homebrew-tap](https://github.com/butterball04/homebrew-tap) to point at the new version with the new SHA256s, and commits.
+3. Rewrites `Casks/mitosis.rb` in [butterball04/homebrew-tap](https://github.com/butterball04/homebrew-tap) to point at the new version with the new SHA256s, and commits.
 
 Once the run finishes (~3 minutes), colleagues get the release with:
 
 ```bash
-brew upgrade mitosis
+brew upgrade --cask mitosis
 ```
 
 **Important:** never delete or re-tag a published version. Homebrew caches SHA256s; re-tagging the same version breaks `brew upgrade` for anyone who installed the original.

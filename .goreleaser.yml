@@ -4,7 +4,7 @@
 #   - Cross-compiled binaries for darwin/linux × amd64/arm64
 #   - Tarballs + SHA256 checksums
 #   - Public GitHub Release assets
-#   - Updated Formula/mitosis.rb committed to butterball04/homebrew-tap
+#   - Updated Casks/mitosis.rb committed to butterball04/homebrew-tap
 #
 version: 2
 
@@ -45,30 +45,28 @@ checksum:
   name_template: "checksums.txt"
   algorithm: sha256
 
-# Homebrew tap: GoReleaser generates Formula/mitosis.rb, commits it to
+# Homebrew tap: GoReleaser generates Casks/mitosis.rb, commits it to
 # butterball04/homebrew-tap, and pushes. The download URLs point at the
-# public S3 bucket; SHA256 sums are computed from the built artifacts.
-brews:
+# public GitHub release; SHA256 sums are computed from the built artifacts.
+homebrew_casks:
   - name: mitosis
     ids: [mitosis]
+    binaries: [mitosis]
     repository:
       owner: butterball04
       name: homebrew-tap
       branch: main
       token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
-    url_template: "https://github.com/butterball04/mitosis/releases/download/{{ .Tag }}/{{ .ArtifactName }}"
-    directory: Formula
+    url:
+      template: "https://github.com/butterball04/mitosis/releases/download/{{ .Tag }}/{{ .ArtifactName }}"
+      verified: "github.com/butterball04/mitosis/"
+    directory: Casks
     homepage: "https://github.com/butterball04/mitosis"
     description: "Instant, isolated database branches for development"
-    license: "MIT"
-    install: |
-      bin.install "mitosis"
-    test: |
-      system "#{bin}/mitosis", "version"
     commit_author:
       name: butterball04
       email: anurag.dhingra@cross-border.jp
-    commit_msg_template: "Bump mitosis formula to {{ .Tag }}"
+    commit_msg_template: "Bump mitosis cask to {{ .Tag }}"
 
 release:
   draft: false
