@@ -5,6 +5,27 @@
 > Scope: Self-hosted AWS RDS/Aurora MySQL 8.0 branching for developers, coding agents, and CI
 > Last updated: 2026-07-10
 
+## Implementation update: production onboarding
+
+Implemented on 2026-07-11:
+
+- `admin host init|install-service` for a private host without source admin credentials;
+- read-only `admin source preflight` with TLS identity, source-mode, GTID, binlog, and role-grant gates;
+- non-executing `admin source grants` with host-scoped SQL and password placeholders;
+- atomic `admin source configure` using env/file/SSM secret references;
+- `admin sync plan` with source size, concurrency, duration assumption, and live ZFS capacity;
+- mandatory `admin sync init --confirm` start gate;
+- portable `admin client bundle` and `mitosis configure --bundle` onboarding;
+- source TLS CA verification in mydumper, source inspection, replication setup, and repair;
+- nonzero host-health exit status and fail-closed legacy source-user provisioning;
+- Terraform IAM inputs for exact SSM parameter/KMS ARNs and AWS CLI installation.
+
+These items close the source-onboarding portion of the release gate. Per-user
+scoped API tokens, persisted operations, automated API SSM tunnel lifecycle,
+data masking, and the complete clean AWS destroy/recreate rehearsal remain
+separate release gates; this implementation must not be represented as the
+entire `v0.3.0` gate passing.
+
 ## 1. Executive Summary
 
 The first public Mitosis release should be a focused, self-hosted MySQL product:

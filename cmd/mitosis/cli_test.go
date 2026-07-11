@@ -27,7 +27,7 @@ func executeCommand(t *testing.T, args ...string) (string, string, error) {
 func TestCommandTreeDeveloperSurface(t *testing.T) {
 	root := buildRootCmd()
 
-	topLevel := []string{"create", "connect", "exec", "diff", "verify", "delete", "list", "status", "version", "admin"}
+	topLevel := []string{"create", "connect", "exec", "diff", "verify", "delete", "list", "status", "configure", "version", "admin"}
 	for _, name := range topLevel {
 		cmd, _, err := root.Find([]string{name})
 		if err != nil || cmd.Name() != name {
@@ -39,7 +39,7 @@ func TestCommandTreeDeveloperSurface(t *testing.T) {
 	if err != nil {
 		t.Fatalf("root help failed: %v", err)
 	}
-	for _, want := range []string{"create", "connect", "exec", "diff", "verify", "delete", "list", "status", "version", "admin"} {
+	for _, want := range []string{"create", "connect", "exec", "diff", "verify", "delete", "list", "status", "configure", "version", "admin"} {
 		if !strings.Contains(stdout, want) {
 			t.Errorf("root help missing %q:\n%s", want, stdout)
 		}
@@ -86,6 +86,9 @@ func TestCommandTreeAdminSurface(t *testing.T) {
 
 	adminSubs := [][]string{
 		{"admin", "connector"},
+		{"admin", "source"},
+		{"admin", "client"},
+		{"admin", "host"},
 		{"admin", "sync"},
 		{"admin", "policy"},
 		{"admin", "health"},
@@ -103,7 +106,7 @@ func TestCommandTreeAdminSurface(t *testing.T) {
 	if err != nil {
 		t.Fatalf("admin help failed: %v", err)
 	}
-	for _, want := range []string{"connector", "sync", "policy", "health", "daemon", "suspend"} {
+	for _, want := range []string{"connector", "source", "client", "host", "sync", "policy", "health", "daemon", "suspend"} {
 		if !strings.Contains(stdout, want) {
 			t.Errorf("admin help missing %q:\n%s", want, stdout)
 		}
@@ -172,7 +175,7 @@ func TestDeprecatedAliasSyncInitWarnsAndDelegates(t *testing.T) {
 	fake := &fakeSyncClient{}
 	newSyncClient = func() (syncAPI, error) { return fake, nil }
 
-	stdout, stderr, err := executeCommand(t, "sync", "init", "--background")
+	stdout, stderr, err := executeCommand(t, "sync", "init", "--confirm", "--background")
 	if err != nil {
 		t.Fatalf("sync init alias failed: %v", err)
 	}
@@ -192,8 +195,8 @@ func TestDeprecatedAliasDoctorWarnsAndDelegates(t *testing.T) {
 	resetCLIState()
 
 	stdout, stderr, err := executeCommand(t, "doctor")
-	if err != nil {
-		t.Fatalf("doctor alias failed: %v", err)
+	if err == nil {
+		t.Fatal("doctor alias should fail when required host checks fail")
 	}
 	if !strings.Contains(stderr, "mitosis admin health") {
 		t.Fatalf("stderr = %q, want health replacement warning", stderr)
@@ -228,12 +231,23 @@ func TestCommandsIncludeExamples(t *testing.T) {
 		{"delete"},
 		{"list"},
 		{"status"},
+		{"configure"},
 		{"version"},
 		{"admin"},
 		{"admin", "connector"},
 		{"admin", "connector", "add"},
 		{"admin", "connector", "list"},
+		{"admin", "source"},
+		{"admin", "source", "preflight"},
+		{"admin", "source", "grants"},
+		{"admin", "source", "configure"},
+		{"admin", "client"},
+		{"admin", "client", "bundle"},
+		{"admin", "host"},
+		{"admin", "host", "init"},
+		{"admin", "host", "install-service"},
 		{"admin", "sync"},
+		{"admin", "sync", "plan"},
 		{"admin", "sync", "init"},
 		{"admin", "sync", "status"},
 		{"admin", "sync", "snapshot"},

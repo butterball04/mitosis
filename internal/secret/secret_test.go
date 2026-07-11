@@ -3,10 +3,44 @@ package secret_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/butterball04/mitosis/internal/secret"
 )
+
+func TestResolve_AWSSSMArnDerivesRegion(t *testing.T) {
+	binDir := t.TempDir()
+	argsFile := filepath.Join(t.TempDir(), "aws-args")
+	aws := filepath.Join(binDir, "aws")
+	script := `#!/bin/sh
+printf '%s\n' "$@" > "$MITOSIS_TEST_ARGS_FILE"
+printf 'resolved-secret\n'
+`
+	if err := os.WriteFile(aws, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("MITOSIS_TEST_ARGS_FILE", argsFile)
+	arn := "arn:aws:ssm:us-east-1:123456789012:parameter/mitosis/prod/api-token"
+
+	value, _, err := (secret.SecretRef{AWSSSM: arn}).Resolve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if value != "resolved-secret" {
+		t.Fatalf("value = %q", value)
+	}
+	args, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"--name\n" + arn, "--region\nus-east-1"} {
+		if !strings.Contains(string(args), want) {
+			t.Errorf("aws args missing %q:\n%s", want, args)
+		}
+	}
+}
 
 func TestResolve_EnvVar(t *testing.T) {
 	const envKey = "TEST_SECRET_ENV_VAR"

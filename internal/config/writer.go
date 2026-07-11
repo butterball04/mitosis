@@ -26,6 +26,9 @@ source:
   replication_user: "mitosis_repl"
   replication_password:
     env: "MITOSIS_REPL_PASSWORD"
+  tls:
+    mode: "VERIFY_IDENTITY"
+    ca_file: "/etc/ssl/certs/rds-ca-bundle.pem"
 
 host:
   zfs_pool: "mitosis-pool"
@@ -98,6 +101,12 @@ func WriteServerConfigTemplate(path string) error {
 		return fmt.Errorf("write server config: %w", err)
 	}
 	return nil
+}
+
+// WriteServerConfig atomically writes a complete server configuration with
+// owner-only permissions. Secret values should be represented by references.
+func WriteServerConfig(path string, cfg *ServerConfig) error {
+	return writeYAMLAtomic(path, cfg)
 }
 
 // WriteClientConfigTemplate writes a client config template to the given path.

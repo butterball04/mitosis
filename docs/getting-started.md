@@ -1,217 +1,249 @@
-# Getting Started
+# Production-safe getting started
 
-This guide walks an operator from a fresh host to a usable development branch.
+This guide starts with a clean clone and an existing AWS MySQL source. It keeps
+the branch host private, never gives source credentials to developers, and
+separates read-only checks from DBA-approved changes.
 
-## 1. Install the CLI
+The recommended first run uses an approved restored snapshot or read-only
+replica. Using a writable production source requires explicit DBA approval and
+the `preflight --allow-writer` override.
 
-Via the public Homebrew tap:
+## 1. Prerequisites
 
-```bash
-brew tap butterball04/tap
-brew install mitosis
-mitosis version
-```
+Local operator machine:
 
-From source:
+- Git and Go 1.25+
+- Terraform 1.0+
+- AWS CLI and Session Manager plugin
+- AWS permissions for the resources in `infra/`
+
+Existing AWS resources and decisions:
+
+- VPC and private subnet
+- RDS/Aurora security group
+- approved MySQL source endpoint
+- organization-approved source CA certificate
+- three SSM SecureStrings: dump password, replication password, and API token
+- a DBA-approved MySQL account host scope for the branch host
+
+Do not paste secret values into shell flags or this repository.
+
+## 2. Clone and verify
 
 ```bash
 git clone https://github.com/butterball04/mitosis.git
 cd mitosis
 go build -o ./bin/mitosis ./cmd/mitosis
-mitosis version
+./scripts/release-gate.sh
 ```
 
-Or use the checksum-verified public release installer:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/butterball04/mitosis/main/scripts/install.sh | sh
-```
-
-## 2. Provision the branch host
-
-Review and copy the example Terraform variables, then apply:
+## 3. Plan the private branch host
 
 ```bash
 cp infra/terraform.tfvars.example infra/terraform.tfvars
-cd infra
-terraform init
-terraform apply
+$EDITOR infra/terraform.tfvars
 ```
 
-After apply finishes, use the printed SSH command to log into the EC2 host.
+For the default private SSM deployment, keep:
 
-## 3. Run guided server setup
+```hcl
+associate_public_ip = false
+allowed_cidrs       = []
+ssh_cidrs           = []
 
-On the EC2 host:
-
-```bash
-mitosis admin connector add
+source_security_group_id = "sg-source-database"
+secret_parameter_arns = [
+  "arn:aws:ssm:REGION:ACCOUNT:parameter/mitosis/prod/dump-password",
+  "arn:aws:ssm:REGION:ACCOUNT:parameter/mitosis/prod/repl-password",
+  "arn:aws:ssm:REGION:ACCOUNT:parameter/mitosis/prod/api-token",
+]
 ```
 
-The guided flow will:
-
-- Validate Docker, ZFS, and `mydumper`
-- Prompt for source database connectivity
-- Create `mitosis_dump` and `mitosis_repl`
-- Generate TLS certs, API token, and `mitosis.env`
-- Write `server.yaml`
-- Generate the systemd unit
-
-For automation, the same flow can run non-interactively:
+Review before applying:
 
 ```bash
-mitosis admin connector add --non-interactive \
-  --source-host <source-db-host> \
-  --source-port 3306 \
-  --admin-user <admin-user> \
-  --admin-password <admin-password> \
-  --advertise-address <branch-hostname> \
-  --zfs-pool <zfs-pool>
+terraform -chdir=infra init
+terraform -chdir=infra plan -out=mitosis.tfplan
+terraform -chdir=infra show mitosis.tfplan
+terraform -chdir=infra apply mitosis.tfplan
 ```
 
-## 4. Start the daemon
+This creates the EC2 host, encrypted EBS volume, ZFS pool, SSM role, and a
+security-group rule allowing MySQL only from the Mitosis host.
 
-If setup successfully wrote the systemd unit:
+## 4. Initialize the host through SSM
+
+Use the `ssm_session_command` Terraform output:
 
 ```bash
+$(terraform -chdir=infra output -raw ssm_session_command)
+```
+
+On the branch host:
+
+```bash
+sudo mitosis admin host init --data-dir /var/lib/mitosis
+sudo mitosis admin health --config /var/lib/mitosis/server.yaml
+```
+
+`admin health` exits nonzero if Docker, ZFS, mydumper, myloader, or the server
+configuration is not ready.
+
+Place the approved source CA on the branch host, for example at
+`/var/lib/mitosis/source-ca.pem`.
+
+## 5. Generate DBA-reviewed grants
+
+This command prints SQL and does not connect to MySQL:
+
+```bash
+mitosis admin source grants --host-pattern '<approved-host-scope>' \
+  > mitosis-grants.sql
+```
+
+The DBA reviews the exact privileges, replaces `<DUMP_PASSWORD>` and
+`<REPLICATION_PASSWORD>` through the organization's secret workflow, and
+executes the SQL. Mitosis does not need a source admin credential.
+
+The legacy `admin connector add` provisioning wizard is fail-closed unless
+`--provision-source-users` is explicitly supplied. It is not recommended for
+production.
+
+## 6. Run read-only preflight
+
+Validate each existing source identity. These commands execute only `SELECT`
+and `SHOW GRANTS` with TLS identity verification:
+
+```bash
+mitosis admin source preflight \
+  --role dump \
+  --source-host '<approved-source-endpoint>' \
+  --source-user mitosis_dump \
+  --password-aws-ssm 'arn:aws:ssm:REGION:ACCOUNT:parameter/mitosis/prod/dump-password' \
+  --ssl-ca /var/lib/mitosis/source-ca.pem
+
+mitosis admin source preflight \
+  --role replication \
+  --source-host '<approved-source-endpoint>' \
+  --source-user mitosis_repl \
+  --password-aws-ssm 'arn:aws:ssm:REGION:ACCOUNT:parameter/mitosis/prod/repl-password' \
+  --ssl-ca /var/lib/mitosis/source-ca.pem
+```
+
+The gate requires:
+
+- successful TLS `VERIFY_IDENTITY` connection;
+- read-only source unless `--allow-writer` is explicitly approved;
+- binary logging enabled, `ROW` format, and GTID mode `ON`;
+- the required grants for the selected role.
+
+## 7. Configure references without editing YAML
+
+```bash
+sudo mitosis --config /var/lib/mitosis/server.yaml admin source configure \
+  --source-host '<approved-source-endpoint>' \
+  --ssl-ca /var/lib/mitosis/source-ca.pem \
+  --dump-password-aws-ssm 'arn:aws:ssm:REGION:ACCOUNT:parameter/mitosis/prod/dump-password' \
+  --replication-password-aws-ssm 'arn:aws:ssm:REGION:ACCOUNT:parameter/mitosis/prod/repl-password' \
+  --api-token-aws-ssm 'arn:aws:ssm:REGION:ACCOUNT:parameter/mitosis/prod/api-token'
+```
+
+This atomically updates `server.yaml` with `0600` permissions. It stores only
+secret references and executes no source SQL.
+
+## 8. Plan sync impact
+
+```bash
+sudo mitosis --config /var/lib/mitosis/server.yaml admin sync plan
+```
+
+The plan is read-only and reports schema/table count, estimated source bytes,
+configured source-read concurrency, duration at the stated throughput
+assumption, the 3x storage recommendation, current ZFS availability, and
+whether capacity is ready. It does not start sync.
+
+## 9. Start the daemon
+
+```bash
+sudo mitosis admin host install-service --data-dir /var/lib/mitosis
 sudo systemctl daemon-reload
 sudo systemctl enable --now mitosis
-sudo journalctl -u mitosis -f
+sudo systemctl status mitosis
 ```
 
-If you are running it manually:
+Create a local operator client on the host:
 
 ```bash
-mitosis admin daemon --config /var/lib/mitosis/server.yaml
+sudo mitosis admin client bundle \
+  --api-url https://127.0.0.1:8400 \
+  --token-aws-ssm 'arn:aws:ssm:REGION:ACCOUNT:parameter/mitosis/prod/api-token' \
+  --ca-cert /var/lib/mitosis/tls/ca.pem \
+  --transport direct \
+  --output /var/lib/mitosis/operator.bundle.yaml
+
+sudo mitosis --config /var/lib/mitosis/operator-client.yaml configure \
+  --bundle /var/lib/mitosis/operator.bundle.yaml
 ```
 
-## 5. Run the initial sync
+## 10. Start the reviewed sync
 
-Kick off the first sync and watch progress:
+The API is not called without `--confirm`:
 
 ```bash
-mitosis admin sync init
+sudo mitosis --config /var/lib/mitosis/operator-client.yaml \
+  admin sync init --confirm --background
+
+sudo mitosis --config /var/lib/mitosis/operator-client.yaml \
+  admin sync status
 ```
 
-Or background it and poll later:
+Wait for phase `ready` before creating branches.
+
+## 11. Generate a developer bundle
+
+For SSM, developers first open the API tunnel using the Terraform output:
 
 ```bash
-mitosis admin sync init --background
-mitosis admin sync status
+terraform -chdir=infra output -raw ssm_api_tunnel_command
 ```
 
-Wait until the sync phase is `ready`.
-
-## 6. Configure a client machine
-
-On a developer machine:
+Run the printed command in a dedicated terminal. Then generate a bundle whose
+API URL points at that local port and whose branch connections also use SSM:
 
 ```bash
-mkdir -p ~/.mitosis
-$EDITOR ~/.mitosis/config.yaml
+mitosis admin client bundle \
+  --api-url https://127.0.0.1:18400 \
+  --token-aws-ssm 'arn:aws:ssm:REGION:ACCOUNT:parameter/mitosis/prod/api-token' \
+  --ca-cert /var/lib/mitosis/tls/ca.pem \
+  --transport ssm \
+  --instance-id '<terraform instance_id>' \
+  --aws-region '<aws region>' \
+  --output developer.bundle.yaml
 ```
 
-For a direct or VPN connection:
+Transfer the non-secret bundle through your approved internal channel. It
+contains the CA certificate, connection settings, and a secret reference—not
+the API token value. Developers need permission to resolve that token reference.
 
-```yaml
-api:
-  url: "https://mitosis.internal:8400"
-  token:
-    file: "/home/alice/.mitosis/token"
-  ca_cert_file: "/home/alice/.mitosis/ca.pem"
-```
-
-For a private EC2 host reached through SSM, first forward the API port using
-the Terraform output `ssm_api_tunnel_command`, then configure branch tunnels:
-
-```yaml
-api:
-  url: "https://127.0.0.1:18400"
-  token:
-    file: "/home/alice/.mitosis/token"
-  ca_cert_file: "/home/alice/.mitosis/ca.pem"
-connect:
-  tunnel:
-    enabled: true
-    transport: "ssm"
-    instance_id: "i-0123456789abcdef0"
-    aws_region: "us-east-1"
-    aws_profile: "engineering"
-    remote_host: "127.0.0.1"
-    local_host: "127.0.0.1"
-```
-
-The client configuration needs:
-
-- API URL from the `mitosis setup` summary
-- API token from the same summary
-- CA certificate path if you are using the generated TLS certs
-
-Sanity-check connectivity:
+On a clean developer machine:
 
 ```bash
+mitosis configure --bundle developer.bundle.yaml
 mitosis status
-mitosis admin health
+mitosis create agent-demo --ttl 1h
+mitosis exec agent-demo --env DATABASE_URL -- npm test
+mitosis delete agent-demo
 ```
 
-## 7. Create the first branch
+Use `--delete-on-exit` with `mitosis exec` for agent and CI cleanup.
+
+## 12. Teardown
+
+Delete branches first, then review the infrastructure destroy plan:
 
 ```bash
-mitosis create dev-demo
-mitosis list
+terraform -chdir=infra plan -destroy
+terraform -chdir=infra destroy
 ```
 
-If your server requires a prefix, use that prefix here:
-
-```bash
-mitosis create dev-demo --ttl 24h
-```
-
-## 8. Connect to the branch
-
-Show credentials:
-
-```bash
-mitosis connect dev-demo
-```
-
-Open a local MySQL shell:
-
-```bash
-mitosis connect dev-demo --shell
-```
-
-If your team uses an SSH bastion:
-
-```bash
-mitosis connect dev-demo --tunnel --shell
-
-Run a coding agent or test command with an injected branch URL:
-
-```bash
-mitosis exec dev-demo --env DATABASE_URL -- npm test
-```
-
-## 9. Clean up
-
-Delete the branch when you are done:
-
-```bash
-mitosis delete dev-demo
-```
-
-If you want to stop compute but keep the dataset:
-
-```bash
-mitosis admin suspend dev-demo
-```
-
-## 10. Useful follow-up commands
-
-```bash
-mitosis status --json
-mitosis list --json
-mitosis admin sync snapshots
-```
-
-If anything fails, start with [docs/troubleshooting.md](troubleshooting.md).
+See [troubleshooting.md](troubleshooting.md) for recovery guidance.

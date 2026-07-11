@@ -78,3 +78,15 @@ variable "mitosis_version" {
   type        = string
   default     = "latest"
 }
+
+variable "secret_parameter_arns" {
+  description = "SSM SecureString parameter ARNs the Mitosis daemon may read"
+  type        = list(string)
+  default     = []
+}
+
+variable "secret_kms_key_arns" {
+  description = "Optional customer-managed KMS key ARNs used by the SecureString parameters"
+  type        = list(string)
+  default     = []
+}

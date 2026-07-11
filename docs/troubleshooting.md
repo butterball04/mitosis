@@ -48,8 +48,8 @@ Verify that the configured `host.zfs_pool` exists and that the mitosis process c
 
 Symptoms:
 
-- `mitosis doctor` reports missing `mydumper` or `myloader`
-- `mitosis sync init` fails before dump or load begins
+- `mitosis admin health` reports missing `mydumper` or `myloader`
+- `mitosis admin sync init --confirm` fails before dump or load begins
 
 Fix:
 
@@ -61,47 +61,49 @@ which myloader
 Install the `mydumper` package that includes both binaries, then rerun:
 
 ```bash
-mitosis sync init --force
+mitosis admin sync plan
+mitosis admin sync init --confirm --force
 ```
 
 ## Server config is invalid
 
 Symptoms:
 
-- `mitosis doctor --config /var/lib/mitosis/server.yaml` fails
-- `mitosis daemon` exits on startup
+- `mitosis admin health --config /var/lib/mitosis/server.yaml` fails
+- `mitosis admin daemon` exits on startup
 
 Fix:
 
-- Re-run `mitosis setup` if the file was only partially generated
+- Re-run `mitosis admin host init --force` if the template was only partially generated
 - Validate YAML indentation and secret references
 - Confirm the environment variables in `mitosis.env` exist
 
 Useful command:
 
 ```bash
-mitosis doctor --config /var/lib/mitosis/server.yaml
+mitosis admin health --config /var/lib/mitosis/server.yaml
 ```
 
 ## Initial sync failed
 
 Symptoms:
 
-- `mitosis sync status` shows phase `error`
-- `mitosis sync init` exits with recovery guidance
+- `mitosis admin sync status` shows phase `error`
+- `mitosis admin sync init --confirm` exits with recovery guidance
 
 Fix:
 
 - If the error is replication-related:
 
 ```bash
-mitosis sync repair
+mitosis admin sync repair
 ```
 
 - Otherwise, restart the sync from scratch:
 
 ```bash
-mitosis sync init --force
+mitosis admin sync plan
+mitosis admin sync init --confirm --force
 ```
 
 Also verify:

@@ -87,6 +87,7 @@ func buildRootCmd() *cobra.Command {
 	root.AddCommand(deleteCmd())
 	root.AddCommand(listCmd())
 	root.AddCommand(statusCmd())
+	root.AddCommand(configureCmd())
 	root.AddCommand(versionCmd())
 	root.AddCommand(adminCmd())
 

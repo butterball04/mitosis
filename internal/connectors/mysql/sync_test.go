@@ -155,6 +155,29 @@ func TestSyncerRepairSQLReplacesCredentialsAndEnablesTLS(t *testing.T) {
 	}
 }
 
+func TestSourceDumpAndReplicationVerifyTheConfiguredCA(t *testing.T) {
+	dumpArgs := MydumperArgs(DumpConfig{
+		Host: "prod-replica.internal", Port: 3306, User: "mitosis_dump",
+		Threads: 4, OutputDir: "/dump", TLSCAFile: "/etc/ssl/rds-ca.pem",
+	})
+	joined := strings.Join(dumpArgs, " ")
+	for _, want := range []string{"--ssl", "--ssl-verify-server-cert", "--ssl-ca /etc/ssl/rds-ca.pem"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("mydumper args missing %q: %s", want, joined)
+		}
+	}
+
+	replSQL := ChangeReplicationSourceSQL(ReplicationConfig{
+		Host: "prod-replica.internal", Port: 3306, User: "mitosis_repl", Password: "secret",
+		BinlogFile: "mysql-bin.000001", BinlogPos: 4, TLSCAFile: "/etc/ssl/rds-ca.pem",
+	})
+	for _, want := range []string{"SOURCE_SSL = 1", "SOURCE_SSL_VERIFY_SERVER_CERT = 1", "SOURCE_SSL_CA = '/etc/ssl/rds-ca.pem'"} {
+		if !strings.Contains(replSQL, want) {
+			t.Errorf("replication SQL missing %q: %s", want, replSQL)
+		}
+	}
+}
+
 func TestReplicationStatusSnapshotEligibility(t *testing.T) {
 	lag := 5
 	if err := (ReplicationStatus{Running: true, SecondsBehind: &lag}).SnapshotEligibility(120); err != nil {

@@ -32,17 +32,42 @@ curl -fsSL https://raw.githubusercontent.com/butterball04/mitosis/main/scripts/i
 
 </details>
 
-## 30-second quickstart
+## Production-safe quickstart
 
 ```bash
-mitosis admin connector add       # operator: configure the branch host
-mitosis admin sync init           # operator: pull from source MySQL
-mitosis status                    # developer: validate a client config
-mitosis create dev-demo --ttl 2h
-mitosis exec dev-demo -- npm test
+# On the private branch host
+sudo mitosis admin host init
+sudo mitosis admin health --config /var/lib/mitosis/server.yaml
+
+# Read-only source checks; run once for each DBA-created identity
+mitosis admin source preflight --role dump \
+  --source-host <approved-read-only-source> --source-user mitosis_dump \
+  --password-aws-ssm <dump-parameter-arn> --ssl-ca <source-ca.pem>
+mitosis admin source preflight --role replication \
+  --source-host <approved-read-only-source> --source-user mitosis_repl \
+  --password-aws-ssm <replication-parameter-arn> --ssl-ca <source-ca.pem>
+
+# Bind existing users by secret reference; this executes no source SQL
+sudo mitosis admin source configure --config /var/lib/mitosis/server.yaml \
+  --source-host <approved-read-only-source> --ssl-ca <source-ca.pem> \
+  --dump-password-aws-ssm <dump-parameter-arn> \
+  --replication-password-aws-ssm <replication-parameter-arn> \
+  --api-token-aws-ssm <api-token-parameter-arn>
+
+sudo mitosis admin sync plan --config /var/lib/mitosis/server.yaml
+mitosis admin sync init --confirm --background
 ```
 
-Full walkthrough: [docs/getting-started.md](docs/getting-started.md)
+Developers then import an operator-generated client bundle and use branches:
+
+```bash
+mitosis configure --bundle developer.bundle.yaml
+mitosis status
+mitosis create dev-demo --ttl 2h
+mitosis exec dev-demo --delete-on-exit -- npm test
+```
+
+Full clean-room walkthrough: [docs/getting-started.md](docs/getting-started.md)
 
 ## Features
 
@@ -81,7 +106,9 @@ Developers / agents using the mitosis CLI
 ## Commands
 
 - `mitosis create|list|connect|exec|diff|delete`: developer and agent workflows
-- `mitosis admin connector add`: guided server-side configuration
+- `mitosis admin host init|install-service`: initialize the private branch host
+- `mitosis admin source preflight|grants|configure`: safe source onboarding
+- `mitosis admin client bundle`: generate portable developer configuration
 - `mitosis admin daemon`: run the API server and background monitors
 - `mitosis admin sync init|status|snapshot|repair|snapshots`: manage source sync
 - `mitosis status`: show overall system health and policy state

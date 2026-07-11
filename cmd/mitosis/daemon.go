@@ -246,6 +246,12 @@ func runDaemon() error {
 	var replicationMonitor replicationRefresher
 	var routerOpts []api.RouterOption
 	if serverCfg != nil && serverCfg.Source.Host != "" {
+		if strings.ToUpper(serverCfg.Source.TLS.Mode) != "VERIFY_IDENTITY" || serverCfg.Source.TLS.CAFile == "" {
+			return fmt.Errorf("source TLS identity verification is required; run `mitosis admin source configure --ssl-ca <ca.pem> ...`")
+		}
+		if _, err := os.Stat(serverCfg.Source.TLS.CAFile); err != nil {
+			return fmt.Errorf("source TLS CA file: %w", err)
+		}
 		dumpPass, dumpWarnings, err := serverCfg.Source.DumpPassword.Resolve()
 		if err != nil {
 			return fmt.Errorf("resolve source dump password: %w", err)
@@ -264,8 +270,9 @@ func runDaemon() error {
 		syncer := &mysqlconn.Syncer{
 			Source: mysqlconn.MySQLSource{
 				Endpoint: mysqlconn.SourceEndpoint{
-					Host: serverCfg.Source.Host,
-					Port: serverCfg.Source.Port,
+					Host:      serverCfg.Source.Host,
+					Port:      serverCfg.Source.Port,
+					TLSCAFile: serverCfg.Source.TLS.CAFile,
 				},
 				Dump: mysqlconn.SourceCredentials{
 					User:     serverCfg.Source.DumpUser,

@@ -10,15 +10,23 @@ import (
 
 // ServerConfig is the server-side configuration for the mitosis daemon.
 type ServerConfig struct {
-	Connector ConnectorConfig    `yaml:"connector"`
-	Source    ServerSourceConfig `yaml:"source"`
-	Host      HostConfig         `yaml:"host"`
-	Branches  BranchConfig       `yaml:"branches"`
-	Docker    DockerConfig       `yaml:"docker"`
-	API       ServerAPIConfig    `yaml:"api"`
-	Sync      SyncConfig         `yaml:"sync"`
-	Metrics   MetricsConfig      `yaml:"metrics"`
-	Proxy     ProxyConfig        `yaml:"proxy"`
+	Connector    ConnectorConfig    `yaml:"connector"`
+	Source       ServerSourceConfig `yaml:"source"`
+	Host         HostConfig         `yaml:"host"`
+	Branches     BranchConfig       `yaml:"branches"`
+	Docker       DockerConfig       `yaml:"docker"`
+	API          ServerAPIConfig    `yaml:"api"`
+	Sync         SyncConfig         `yaml:"sync"`
+	Metrics      MetricsConfig      `yaml:"metrics"`
+	Proxy        ProxyConfig        `yaml:"proxy"`
+	TeamDefaults TeamDefaultsConfig `yaml:"team_defaults,omitempty"`
+}
+
+type TeamDefaultsConfig struct {
+	ConnectMode string `yaml:"connect_mode,omitempty"`
+	ConnectHost string `yaml:"connect_host,omitempty"`
+	SSHUser     string `yaml:"ssh_user,omitempty"`
+	SSHHost     string `yaml:"ssh_host,omitempty"`
 }
 
 // MetricsConfig controls the Prometheus metrics endpoint.
@@ -42,6 +50,13 @@ type ServerSourceConfig struct {
 	DumpPassword        secret.SecretRef `yaml:"dump_password"`
 	ReplicationUser     string           `yaml:"replication_user"`
 	ReplicationPassword secret.SecretRef `yaml:"replication_password"`
+	TLS                 SourceTLSConfig  `yaml:"tls"`
+}
+
+// SourceTLSConfig requires identity verification for production source reads.
+type SourceTLSConfig struct {
+	Mode   string `yaml:"mode"`
+	CAFile string `yaml:"ca_file"`
 }
 
 // ServerAPIConfig holds the API listener configuration for the server.

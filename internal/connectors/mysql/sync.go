@@ -83,6 +83,7 @@ type DumpConfig struct {
 	Password  string
 	Threads   int
 	OutputDir string
+	TLSCAFile string
 }
 
 type LoadConfig struct {
@@ -100,13 +101,15 @@ type ReplicationConfig struct {
 	Password   string
 	BinlogFile string
 	BinlogPos  int64
+	TLSCAFile  string
 }
 
 // SourceEndpoint identifies the upstream MySQL server independently from the
 // credentials used for each operation.
 type SourceEndpoint struct {
-	Host string
-	Port int
+	Host      string
+	Port      int
+	TLSCAFile string
 }
 
 // SourceCredentials contains one least-privilege upstream identity.
@@ -140,12 +143,17 @@ type Syncer struct {
 // caching_sha2_password (the default in Aurora MySQL) can connect; that plugin
 // refuses to transmit credentials over a plaintext connection.
 func MydumperArgs(cfg DumpConfig) []string {
-	return []string{
+	args := []string{
 		"-h", cfg.Host,
 		"-P", strconv.Itoa(cfg.Port),
 		"-u", cfg.User,
 		"-t", strconv.Itoa(cfg.Threads),
 		"--ssl",
+	}
+	if cfg.TLSCAFile != "" {
+		args = append(args, "--ssl-verify-server-cert", "--ssl-ca", cfg.TLSCAFile)
+	}
+	return append(args,
 		// Deliberately omit --routines and --events: both require privileges that
 		// managed MySQL services (notably RDS/Aurora) often refuse to GRANT to a
 		// non-admin user. Triggers are kept because they're table-scoped and use
@@ -156,7 +164,7 @@ func MydumperArgs(cfg DumpConfig) []string {
 		"--trx-consistency-only",
 		"--regex", `^(?!(mysql|information_schema|performance_schema|sys)\.)`,
 		"-o", cfg.OutputDir,
-	}
+	)
 }
 
 // MyloaderArgs constructs the command-line arguments for myloader.
@@ -201,15 +209,19 @@ func ParseMydumperMetadata(content string) (string, int64, error) {
 
 // ChangeReplicationSourceSQL generates the SQL to configure replication.
 func ChangeReplicationSourceSQL(cfg ReplicationConfig) string {
+	tlsVerification := ""
+	if cfg.TLSCAFile != "" {
+		tlsVerification = fmt.Sprintf(",\n  SOURCE_SSL_VERIFY_SERVER_CERT = 1,\n  SOURCE_SSL_CA = '%s'", escapeMySQLString(cfg.TLSCAFile))
+	}
 	return fmt.Sprintf(`CHANGE REPLICATION SOURCE TO
   SOURCE_HOST = '%s',
   SOURCE_PORT = %d,
   SOURCE_USER = '%s',
   SOURCE_PASSWORD = '%s',
-  SOURCE_SSL = 1,
+  SOURCE_SSL = 1%s,
   SOURCE_LOG_FILE = '%s',
   SOURCE_LOG_POS = %d;`,
-		cfg.Host, cfg.Port, cfg.User, cfg.Password,
+		escapeMySQLString(cfg.Host), cfg.Port, escapeMySQLString(cfg.User), escapeMySQLString(cfg.Password), tlsVerification,
 		cfg.BinlogFile, cfg.BinlogPos)
 }
 
@@ -315,6 +327,7 @@ func (s *Syncer) InitialSync(force bool) error {
 			Password:  s.Source.Dump.Password,
 			Threads:   s.Workers,
 			OutputDir: s.DumpDir,
+			TLSCAFile: s.Source.Endpoint.TLSCAFile,
 		})
 		cmd := exec.Command("mydumper", args...)
 		setMySQLPassword(cmd, s.Source.Dump.Password)
@@ -590,19 +603,24 @@ func (s *Syncer) replicationRepairSQL(status ReplicationStatus) string {
 	if status.BinlogFile != "" && status.BinlogPos > 0 {
 		coordinates = fmt.Sprintf(",\n  SOURCE_LOG_FILE = '%s',\n  SOURCE_LOG_POS = %d", status.BinlogFile, status.BinlogPos)
 	}
+	tlsVerification := ""
+	if s.Source.Endpoint.TLSCAFile != "" {
+		tlsVerification = fmt.Sprintf(",\n  SOURCE_SSL_VERIFY_SERVER_CERT = 1,\n  SOURCE_SSL_CA = '%s'", escapeMySQLString(s.Source.Endpoint.TLSCAFile))
+	}
 	return fmt.Sprintf(`STOP REPLICA;
 CHANGE REPLICATION SOURCE TO
   SOURCE_HOST = '%s',
   SOURCE_PORT = %d,
   SOURCE_USER = '%s',
   SOURCE_PASSWORD = '%s',
-  SOURCE_SSL = 1%s;
+  SOURCE_SSL = 1%s%s;
 START REPLICA;
 `,
-		s.Source.Endpoint.Host,
+		escapeMySQLString(s.Source.Endpoint.Host),
 		s.Source.Endpoint.Port,
-		s.Source.Replication.User,
-		s.Source.Replication.Password,
+		escapeMySQLString(s.Source.Replication.User),
+		escapeMySQLString(s.Source.Replication.Password),
+		tlsVerification,
 		coordinates,
 	)
 }
@@ -658,15 +676,18 @@ WHERE table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 
 }
 
 func (s *Syncer) runSourceQuery(sql string) (string, error) {
-	cmd := exec.Command(
-		"mysql",
+	args := []string{
 		"-h", s.Source.Endpoint.Host,
 		"-P", strconv.Itoa(s.Source.Endpoint.Port),
 		"-u", s.Source.Dump.User,
 		"--batch",
 		"--skip-column-names",
-		"-e", sql,
-	)
+	}
+	if s.Source.Endpoint.TLSCAFile != "" {
+		args = append(args, "--ssl-mode=VERIFY_IDENTITY", "--ssl-ca="+s.Source.Endpoint.TLSCAFile)
+	}
+	args = append(args, "-e", sql)
+	cmd := exec.Command("mysql", args...)
 	setMySQLPassword(cmd, s.Source.Dump.Password)
 	out, err := cmd.Output()
 	if err != nil {
@@ -679,7 +700,14 @@ func setMySQLPassword(cmd *exec.Cmd, password string) {
 	if password == "" {
 		return
 	}
-	cmd.Env = append(os.Environ(), "MYSQL_PWD="+password)
+	const prefix = "MYSQL_PWD="
+	env := make([]string, 0, len(os.Environ())+1)
+	for _, item := range os.Environ() {
+		if !strings.HasPrefix(item, prefix) {
+			env = append(env, item)
+		}
+	}
+	cmd.Env = append(env, prefix+password)
 }
 
 func (s *Syncer) replicationSourceSQL(binlogFile string, binlogPos int64) string {
@@ -690,7 +718,13 @@ func (s *Syncer) replicationSourceSQL(binlogFile string, binlogPos int64) string
 		Password:   s.Source.Replication.Password,
 		BinlogFile: binlogFile,
 		BinlogPos:  binlogPos,
+		TLSCAFile:  s.Source.Endpoint.TLSCAFile,
 	})
+}
+
+func escapeMySQLString(value string) string {
+	value = strings.ReplaceAll(value, `\`, `\\`)
+	return strings.ReplaceAll(value, `'`, `\'`)
 }
 
 func (s *Syncer) monitorDumpProgress(estimate syncWorkEstimate, done <-chan struct{}) {

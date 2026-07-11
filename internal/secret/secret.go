@@ -60,13 +60,17 @@ func (s SecretRef) Resolve() (string, []string, error) {
 		return strings.TrimRight(string(data), "\r\n"), nil, nil
 	}
 
-	cmd := exec.Command(
-		"aws", "ssm", "get-parameter",
+	args := []string{"ssm", "get-parameter",
 		"--name", s.AWSSSM,
 		"--with-decryption",
 		"--query", "Parameter.Value",
 		"--output", "text",
-	)
+	}
+	arnParts := strings.Split(s.AWSSSM, ":")
+	if len(arnParts) >= 6 && arnParts[0] == "arn" && arnParts[2] == "ssm" && arnParts[3] != "" {
+		args = append(args, "--region", arnParts[3])
+	}
+	cmd := exec.Command("aws", args...)
 	output, err := cmd.Output()
 	if err != nil {
 		return "", nil, fmt.Errorf("resolve aws_ssm secret %q: %w", s.AWSSSM, err)

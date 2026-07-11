@@ -31,6 +31,9 @@ func adminCmd() *cobra.Command {
 `),
 	}
 	cmd.AddCommand(connectorCmd())
+	cmd.AddCommand(sourceCmd())
+	cmd.AddCommand(adminClientCmd())
+	cmd.AddCommand(adminHostCmd())
 	cmd.AddCommand(adminSyncCmd())
 	cmd.AddCommand(policyCmd())
 	cmd.AddCommand(healthCmd())
@@ -121,6 +124,7 @@ func adminSyncCmd() *cobra.Command {
 `),
 	}
 	cmd.AddCommand(syncInitCmd())
+	cmd.AddCommand(syncPlanCmd())
 	cmd.AddCommand(syncStatusCmd())
 	cmd.AddCommand(syncSnapshotCmd())
 	cmd.AddCommand(syncRepairCmd())

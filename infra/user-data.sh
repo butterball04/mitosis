@@ -13,7 +13,8 @@ apt-get install -y \
   mydumper \
   nvme-cli \
   jq \
-  curl
+  curl \
+  awscli
 
 systemctl enable docker
 systemctl start docker

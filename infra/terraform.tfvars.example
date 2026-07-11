@@ -41,3 +41,13 @@ ebs_device = "/dev/xvdf"
 # Version tag to install after SSH using scripts/install.sh.
 # Use "latest" to resolve the newest GitHub release.
 mitosis_version = "latest"
+
+# Exact SSM SecureString parameter ARNs used for dump, replication, and API credentials.
+secret_parameter_arns = [
+  "arn:aws:ssm:us-east-1:123456789012:parameter/mitosis/prod/dump-password",
+  "arn:aws:ssm:us-east-1:123456789012:parameter/mitosis/prod/repl-password",
+  "arn:aws:ssm:us-east-1:123456789012:parameter/mitosis/prod/api-token",
+]
+
+# Only needed when those SecureStrings use a customer-managed KMS key.
+secret_kms_key_arns = []

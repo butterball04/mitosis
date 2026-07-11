@@ -108,6 +108,28 @@ resource "aws_iam_role_policy_attachment" "ssm" {
   policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
 }
 
+resource "aws_iam_role_policy" "mitosis_secrets" {
+  count = length(var.secret_parameter_arns) == 0 ? 0 : 1
+
+  name_prefix = "mitosis-secret-read-"
+  role        = aws_iam_role.mitosis.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = concat(
+      [{
+        Effect   = "Allow"
+        Action   = ["ssm:GetParameter", "ssm:GetParameters"]
+        Resource = var.secret_parameter_arns
+      }],
+      length(var.secret_kms_key_arns) == 0 ? [] : [{
+        Effect   = "Allow"
+        Action   = ["kms:Decrypt"]
+        Resource = var.secret_kms_key_arns
+      }]
+    )
+  })
+}
+
 resource "aws_iam_instance_profile" "mitosis" {
   name_prefix = "mitosis-branch-host-"
   role        = aws_iam_role.mitosis.name
