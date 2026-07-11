@@ -36,7 +36,7 @@ func NewRouter(mgr *branch.Manager, token string, opts ...RouterOption) http.Han
 	r.Use(authMiddleware(token))
 
 	r.Route("/api/v1", func(r chi.Router) {
-		r.Post("/branches", createBranch(mgr, cfg.proxy))
+		r.Post("/branches", createBranch(mgr, cfg.proxy, cfg.sync, cfg.diff))
 		r.Get("/branches", listBranches(mgr))
 		r.Get("/branches/{name}", getBranch(mgr))
 		r.Delete("/branches/{name}", deleteBranch(mgr))
@@ -157,14 +157,47 @@ type createRequest struct {
 	Name         string `json:"name"`
 	FromSnapshot string `json:"from_snapshot"`
 	TTL          string `json:"ttl"`
+	AllowStale   bool   `json:"allow_stale"`
 }
 
-func createBranch(mgr *branch.Manager, proxy ProxyStatus) http.HandlerFunc {
+func createBranch(mgr *branch.Manager, proxy ProxyStatus, syncHandler SyncHandler, diffCfg DiffConfig) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req createRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErrorWithHint(w, http.StatusBadRequest, "invalid_request", "invalid request body", "send a JSON object with at least a branch name")
 			return
+		}
+		if syncHandler != nil {
+			state := syncHandler.Status()
+			if state.Phase != branch.SyncPhaseReady {
+				writeErrorWithHint(w, http.StatusConflict, "connector_not_ready", fmt.Sprintf("sync phase is %q", state.Phase), "wait for initial sync to complete and retry")
+				return
+			}
+			if state.ReplicationCheckedAt.IsZero() || !state.ReplicationRunning {
+				writeErrorWithHint(w, http.StatusConflict, "replication_unhealthy", "source replication is not running", "run `mitosis admin sync repair`, then wait for replication health to recover")
+				return
+			}
+			if state.ReplicationLagSeconds == nil {
+				writeErrorWithHint(w, http.StatusConflict, "replication_unhealthy", "source replication lag is unknown", "wait for a successful replication health poll and retry")
+				return
+			}
+			if *state.ReplicationLagSeconds > 120 {
+				writeErrorWithHint(w, http.StatusConflict, "replication_unhealthy", fmt.Sprintf("source replication lag is %ds", *state.ReplicationLagSeconds), "wait for replication lag to fall below 120s and retry")
+				return
+			}
+			if diffCfg.SnapshotIntervalMinutes > 0 && !req.AllowStale {
+				snapshots, err := mgr.ListSnapshots()
+				if err != nil || len(snapshots) == 0 {
+					writeErrorWithHint(w, http.StatusConflict, "connector_not_ready", "no eligible snapshot is available", "take a healthy snapshot and retry")
+					return
+				}
+				latest := snapshots[len(snapshots)-1]
+				maxAge := time.Duration(diffCfg.SnapshotIntervalMinutes*2) * time.Minute
+				if latest.CreatedAt.IsZero() || time.Since(latest.CreatedAt) > maxAge {
+					writeErrorWithHint(w, http.StatusConflict, "snapshot_too_stale", fmt.Sprintf("latest snapshot is older than %s", maxAge), "repair snapshot scheduling or retry with allow_stale=true after reviewing the risk")
+					return
+				}
+			}
 		}
 
 		var opts branch.CreateOptions
@@ -505,23 +538,36 @@ func getStatus(mgr *branch.Manager, sh SyncHandler, proxy ProxyStatus, diffCfg D
 
 		if sh != nil {
 			state := sh.Status()
-			resp["sync_phase"] = state.Phase
-			resp["sync_error_class"] = state.ErrorClass
-			resp["sync_error_detail"] = state.ErrorDetail
+			addSyncStatus(resp, state)
 		} else {
 			// Fallback: read sync state from the branch manager
 			state := mgr.SyncState()
-			resp["sync_phase"] = state.Phase
-			resp["sync_error_class"] = state.ErrorClass
-			resp["sync_error_detail"] = state.ErrorDetail
+			addSyncStatus(resp, state)
 			resp["last_snapshot_name"] = state.LastSnapshotName
-			resp["snapshot_age_seconds"] = branchSnapshotAgeSeconds(state.LastSnapshotName, time.Now())
+			resp["snapshot_age_seconds"] = statusSnapshotAgeSeconds(mgr, state.LastSnapshotName, time.Now())
 		}
 
 		if sh != nil {
 			state := sh.Status()
 			resp["last_snapshot_name"] = state.LastSnapshotName
-			resp["snapshot_age_seconds"] = branchSnapshotAgeSeconds(state.LastSnapshotName, time.Now())
+			resp["snapshot_age_seconds"] = statusSnapshotAgeSeconds(mgr, state.LastSnapshotName, time.Now())
+		}
+		if snapshots, err := mgr.ListSnapshots(); err == nil && len(snapshots) > 0 {
+			latest := snapshots[len(snapshots)-1]
+			if !latest.CreatedAt.IsZero() {
+				resp["last_snapshot_name"] = latest.Name
+				age := time.Since(latest.CreatedAt)
+				if age < 0 {
+					age = 0
+				}
+				resp["snapshot_age_seconds"] = int64(age.Seconds())
+			}
+		}
+		if diffCfg.SnapshotIntervalMinutes > 0 {
+			maxAgeSeconds := int64(diffCfg.SnapshotIntervalMinutes * 2 * 60)
+			ageSeconds, _ := resp["snapshot_age_seconds"].(int64)
+			resp["max_snapshot_age_seconds"] = maxAgeSeconds
+			resp["snapshot_stale"] = ageSeconds > maxAgeSeconds
 		}
 
 		if proxy.Enabled {
@@ -539,6 +585,16 @@ func getStatus(mgr *branch.Manager, sh SyncHandler, proxy ProxyStatus, diffCfg D
 
 		writeJSON(w, http.StatusOK, resp)
 	}
+}
+
+func addSyncStatus(resp map[string]any, state branch.SyncState) {
+	resp["sync_phase"] = state.Phase
+	resp["sync_error_class"] = state.ErrorClass
+	resp["sync_error_detail"] = state.ErrorDetail
+	resp["replication_running"] = state.ReplicationRunning
+	resp["replication_lag_seconds"] = state.ReplicationLagSeconds
+	resp["replication_checked_at"] = state.ReplicationCheckedAt
+	resp["replication_error"] = state.ReplicationError
 }
 
 // --- Response helpers ---
@@ -645,6 +701,21 @@ func branchSnapshotAgeSeconds(snapshot string, now time.Time) int64 {
 		return 0
 	}
 	return int64(now.Sub(parsed).Seconds())
+}
+
+func statusSnapshotAgeSeconds(mgr *branch.Manager, snapshot string, now time.Time) int64 {
+	if snapshots, err := mgr.ListSnapshots(); err == nil {
+		for _, candidate := range snapshots {
+			if candidate.Name == snapshot && !candidate.CreatedAt.IsZero() {
+				age := now.Sub(candidate.CreatedAt)
+				if age < 0 {
+					return 0
+				}
+				return int64(age.Seconds())
+			}
+		}
+	}
+	return branchSnapshotAgeSeconds(snapshot, now)
 }
 
 func parseSnapshotTime(snapshot string) (time.Time, bool) {

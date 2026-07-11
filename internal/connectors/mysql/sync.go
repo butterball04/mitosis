@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/butterball04/mitosis/internal/branch"
-	"github.com/butterball04/mitosis/internal/config"
 	internalmysql "github.com/butterball04/mitosis/internal/mysql"
 	"github.com/butterball04/mitosis/internal/zfs"
 )
@@ -22,6 +21,19 @@ type ReplicationStatus struct {
 	BinlogPos     int64  `json:"binlog_pos"`
 	SecondsBehind *int   `json:"seconds_behind"`
 	LastError     string `json:"last_error"`
+}
+
+func (r ReplicationStatus) SnapshotEligibility(maxLagSeconds int) error {
+	if !r.Running {
+		return fmt.Errorf("replication is not running")
+	}
+	if r.SecondsBehind == nil {
+		return fmt.Errorf("replication lag is unknown")
+	}
+	if *r.SecondsBehind > maxLagSeconds {
+		return fmt.Errorf("replication lag is %ds, maximum is %ds", *r.SecondsBehind, maxLagSeconds)
+	}
+	return nil
 }
 
 // ReplicationPosition captures the exact replication coordinates for a snapshot.
@@ -71,6 +83,7 @@ type DumpConfig struct {
 	Password  string
 	Threads   int
 	OutputDir string
+	TLSCAFile string
 }
 
 type LoadConfig struct {
@@ -88,17 +101,40 @@ type ReplicationConfig struct {
 	Password   string
 	BinlogFile string
 	BinlogPos  int64
+	TLSCAFile  string
+}
+
+// SourceEndpoint identifies the upstream MySQL server independently from the
+// credentials used for each operation.
+type SourceEndpoint struct {
+	Host      string
+	Port      int
+	TLSCAFile string
+}
+
+// SourceCredentials contains one least-privilege upstream identity.
+type SourceCredentials struct {
+	User     string
+	Password string
+}
+
+// MySQLSource keeps dump and replication identities separate by construction.
+type MySQLSource struct {
+	Endpoint    SourceEndpoint
+	Dump        SourceCredentials
+	Replication SourceCredentials
 }
 
 // Syncer orchestrates MySQL-specific sync from an RDS source.
 type Syncer struct {
-	Source   config.SourceConfig
-	ZFS      zfs.Manager
-	MySQL    internalmysql.Engine
-	DumpDir  string
-	BaseDir  string
-	Workers  int
-	Progress func(SyncProgress)
+	Source      MySQLSource
+	ZFS         zfs.Manager
+	MySQL       internalmysql.Engine
+	DumpDir     string
+	BaseDir     string
+	Workers     int
+	Progress    func(SyncProgress)
+	ExecBaseSQL func(string) error
 }
 
 // MydumperArgs constructs the command-line arguments for mydumper.
@@ -107,13 +143,17 @@ type Syncer struct {
 // caching_sha2_password (the default in Aurora MySQL) can connect; that plugin
 // refuses to transmit credentials over a plaintext connection.
 func MydumperArgs(cfg DumpConfig) []string {
-	return []string{
+	args := []string{
 		"-h", cfg.Host,
 		"-P", strconv.Itoa(cfg.Port),
 		"-u", cfg.User,
-		"-p", cfg.Password,
 		"-t", strconv.Itoa(cfg.Threads),
 		"--ssl",
+	}
+	if cfg.TLSCAFile != "" {
+		args = append(args, "--ssl-verify-server-cert", "--ssl-ca", cfg.TLSCAFile)
+	}
+	return append(args,
 		// Deliberately omit --routines and --events: both require privileges that
 		// managed MySQL services (notably RDS/Aurora) often refuse to GRANT to a
 		// non-admin user. Triggers are kept because they're table-scoped and use
@@ -124,7 +164,7 @@ func MydumperArgs(cfg DumpConfig) []string {
 		"--trx-consistency-only",
 		"--regex", `^(?!(mysql|information_schema|performance_schema|sys)\.)`,
 		"-o", cfg.OutputDir,
-	}
+	)
 }
 
 // MyloaderArgs constructs the command-line arguments for myloader.
@@ -169,23 +209,35 @@ func ParseMydumperMetadata(content string) (string, int64, error) {
 
 // ChangeReplicationSourceSQL generates the SQL to configure replication.
 func ChangeReplicationSourceSQL(cfg ReplicationConfig) string {
+	tlsVerification := ""
+	if cfg.TLSCAFile != "" {
+		tlsVerification = fmt.Sprintf(",\n  SOURCE_SSL_VERIFY_SERVER_CERT = 1,\n  SOURCE_SSL_CA = '%s'", escapeMySQLString(cfg.TLSCAFile))
+	}
 	return fmt.Sprintf(`CHANGE REPLICATION SOURCE TO
   SOURCE_HOST = '%s',
   SOURCE_PORT = %d,
   SOURCE_USER = '%s',
   SOURCE_PASSWORD = '%s',
+  SOURCE_SSL = 1%s,
   SOURCE_LOG_FILE = '%s',
   SOURCE_LOG_POS = %d;`,
-		cfg.Host, cfg.Port, cfg.User, cfg.Password,
+		escapeMySQLString(cfg.Host), cfg.Port, escapeMySQLString(cfg.User), escapeMySQLString(cfg.Password), tlsVerification,
 		cfg.BinlogFile, cfg.BinlogPos)
 }
 
 // ParseReplicaStatus converts a SHOW REPLICA STATUS result map into ReplicationStatus.
 func ParseReplicaStatus(status map[string]string) ReplicationStatus {
+	lastError := status["Last_SQL_Error"]
+	if lastError == "" {
+		lastError = status["Last_IO_Error"]
+	}
 	rs := ReplicationStatus{
 		SourceHost: status["Source_Host"],
-		BinlogFile: status["Source_Log_File"],
-		LastError:  status["Last_SQL_Error"],
+		BinlogFile: status["Relay_Source_Log_File"],
+		LastError:  lastError,
+	}
+	if rs.BinlogFile == "" {
+		rs.BinlogFile = status["Source_Log_File"]
 	}
 
 	rs.Running = status["Replica_IO_Running"] == "Yes" && status["Replica_SQL_Running"] == "Yes"
@@ -203,8 +255,47 @@ func ParseReplicaStatus(status map[string]string) ReplicationStatus {
 	return rs
 }
 
-// InitialSync performs the full initial sync from RDS.
-func (s *Syncer) InitialSync() error {
+// ReplicaStatus returns the live state of the base replica channel.
+func (s *Syncer) ReplicaStatus() (ReplicationStatus, error) {
+	cmd := exec.Command(
+		"mysql",
+		"-h", "127.0.0.1",
+		"-P", "3307",
+		"-u", "root",
+		"--batch",
+		"--raw",
+		"-e", "SHOW REPLICA STATUS",
+	)
+	output, err := cmd.Output()
+	if err != nil {
+		return ReplicationStatus{}, fmt.Errorf("show replica status: %w", err)
+	}
+	rows := strings.Split(strings.TrimSpace(string(output)), "\n")
+	if len(rows) < 2 {
+		return ReplicationStatus{}, fmt.Errorf("show replica status returned no replication channel")
+	}
+	headings := strings.Split(rows[0], "\t")
+	values := strings.Split(rows[1], "\t")
+	status := make(map[string]string, len(headings))
+	for i, heading := range headings {
+		if i < len(values) {
+			status[heading] = values[i]
+		}
+	}
+	return ParseReplicaStatus(status), nil
+}
+
+// InitialSync performs the full initial sync from RDS. Force discards partial
+// dump and base working data while preserving ZFS snapshots and branch clones.
+func (s *Syncer) InitialSync(force bool) error {
+	if force {
+		if err := os.RemoveAll(s.DumpDir); err != nil {
+			return fmt.Errorf("clear dump directory: %w", err)
+		}
+		if err := os.MkdirAll(s.DumpDir, 0755); err != nil {
+			return fmt.Errorf("create dump directory: %w", err)
+		}
+	}
 	estimate := s.sourceWorkEstimate()
 	s.emitProgress(SyncProgress{
 		Phase:       branch.SyncPhaseDumping,
@@ -223,21 +314,28 @@ func (s *Syncer) InitialSync() error {
 	if !dumpExists {
 		fmt.Println("Phase 1: Dumping from RDS...")
 		dumpDone := make(chan struct{})
-		go s.monitorDumpProgress(estimate, dumpDone)
+		dumpMonitorDone := make(chan struct{})
+		go func() {
+			s.monitorDumpProgress(estimate, dumpDone)
+			close(dumpMonitorDone)
+		}()
 
 		args := MydumperArgs(DumpConfig{
-			Host:      s.Source.Host,
-			Port:      s.Source.Port,
-			User:      s.Source.User,
-			Password:  s.Source.Password,
+			Host:      s.Source.Endpoint.Host,
+			Port:      s.Source.Endpoint.Port,
+			User:      s.Source.Dump.User,
+			Password:  s.Source.Dump.Password,
 			Threads:   s.Workers,
 			OutputDir: s.DumpDir,
+			TLSCAFile: s.Source.Endpoint.TLSCAFile,
 		})
 		cmd := exec.Command("mydumper", args...)
+		setMySQLPassword(cmd, s.Source.Dump.Password)
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		err := cmd.Run()
 		close(dumpDone)
+		<-dumpMonitorDone
 		if err != nil {
 			return fmt.Errorf("mydumper failed: %w", err)
 		}
@@ -252,12 +350,12 @@ func (s *Syncer) InitialSync() error {
 		estimate.BytesTotal = dumpBytes
 	}
 	s.emitProgress(SyncProgress{
-		Phase:             branch.SyncPhaseLoading,
-		TablesTotal:       estimate.TablesTotal,
-		TablesCompleted:   maxInt(tablesCompleted, estimate.TablesTotal),
-		BytesTotal:        estimate.BytesTotal,
-		BytesTransferred:  dumpBytes,
-		LastSnapshotName:  "",
+		Phase:            branch.SyncPhaseLoading,
+		TablesTotal:      estimate.TablesTotal,
+		TablesCompleted:  maxInt(tablesCompleted, estimate.TablesTotal),
+		BytesTotal:       estimate.BytesTotal,
+		BytesTransferred: dumpBytes,
+		LastSnapshotName: "",
 	})
 
 	// Parse metadata for binlog position
@@ -273,15 +371,25 @@ func (s *Syncer) InitialSync() error {
 
 	// Phase 2: Start base MySQL container
 	fmt.Println("Phase 2: Starting base MySQL instance...")
+	if force {
+		_ = s.MySQL.StopBranch("base")
+		if err := clearDirectoryContents(s.currentBaseDir()); err != nil {
+			return fmt.Errorf("clear base directory: %w", err)
+		}
+	}
 	_, err = s.MySQL.StartBranch("base", s.currentBaseDir(), 3307, "")
 	if err != nil {
-		fmt.Printf("Base container start: %v (may already be running)\n", err)
+		return fmt.Errorf("start base mysql: %w", err)
 	}
 
 	// Phase 3: Load dump
 	fmt.Println("Phase 3: Loading dump into base instance...")
 	loadDone := make(chan struct{})
-	go s.monitorLoadProgress(estimate, loadDone)
+	loadMonitorDone := make(chan struct{})
+	go func() {
+		s.monitorLoadProgress(estimate, loadDone)
+		close(loadMonitorDone)
+	}()
 
 	loaderArgs := MyloaderArgs(LoadConfig{
 		Host:     "127.0.0.1",
@@ -295,29 +403,24 @@ func (s *Syncer) InitialSync() error {
 	loadCmd.Stderr = os.Stderr
 	err = loadCmd.Run()
 	close(loadDone)
+	<-loadMonitorDone
 	if err != nil {
 		return fmt.Errorf("myloader failed (dump preserved at %s): %w", s.DumpDir, err)
 	}
 	s.emitProgress(SyncProgress{
-		Phase:             branch.SyncPhaseReplicating,
-		TablesTotal:       estimate.TablesTotal,
-		TablesCompleted:   estimate.TablesTotal,
-		BytesTotal:        estimate.BytesTotal,
-		BytesTransferred:  estimate.BytesTotal,
+		Phase:            branch.SyncPhaseReplicating,
+		TablesTotal:      estimate.TablesTotal,
+		TablesCompleted:  estimate.TablesTotal,
+		BytesTotal:       estimate.BytesTotal,
+		BytesTransferred: estimate.BytesTotal,
 	})
 	fmt.Println("Phase 3: Load complete")
 
 	// Phase 4: Configure replication
 	fmt.Println("Phase 4: Configuring replication...")
-	replSQL := ChangeReplicationSourceSQL(ReplicationConfig{
-		Host:       s.Source.Host,
-		Port:       s.Source.Port,
-		User:       s.Source.User,
-		Password:   s.Source.Password,
-		BinlogFile: binlogFile,
-		BinlogPos:  binlogPos,
-	})
-	mysqlCmd := exec.Command("mysql", "-h", "127.0.0.1", "-P", "3307", "-u", "root", "-e", replSQL+"\nSTART REPLICA;")
+	replSQL := s.replicationSourceSQL(binlogFile, binlogPos)
+	mysqlCmd := exec.Command("mysql", "-h", "127.0.0.1", "-P", "3307", "-u", "root")
+	mysqlCmd.Stdin = strings.NewReader(replSQL + "\nSTART REPLICA;\n")
 	mysqlCmd.Stdout = os.Stdout
 	mysqlCmd.Stderr = os.Stderr
 	if err := mysqlCmd.Run(); err != nil {
@@ -325,19 +428,23 @@ func (s *Syncer) InitialSync() error {
 	}
 	fmt.Println("Phase 4: Replication started")
 
-	// Phase 5: Take initial snapshot
-	fmt.Println("Phase 5: Taking initial ZFS snapshot...")
-	snapName, err := s.ZFS.CreateSnapshot("snap-init")
+	// Phase 5: Wait for replication to be healthy, then take a quiesced snapshot.
+	fmt.Println("Phase 5: Waiting for replication and taking initial ZFS snapshot...")
+	if err := s.waitForReplicationHealthy(5*time.Minute, 120); err != nil {
+		return fmt.Errorf("wait for replica before initial snapshot: %w", err)
+	}
+	snapshot, err := s.TakeSnapshotV2()
 	if err != nil {
 		return fmt.Errorf("create snapshot: %w", err)
 	}
+	snapName := snapshot.Name
 	s.emitProgress(SyncProgress{
-		Phase:             branch.SyncPhaseReplicating,
-		TablesTotal:       estimate.TablesTotal,
-		TablesCompleted:   estimate.TablesTotal,
-		BytesTotal:        estimate.BytesTotal,
-		BytesTransferred:  estimate.BytesTotal,
-		LastSnapshotName:  snapName,
+		Phase:            branch.SyncPhaseReplicating,
+		TablesTotal:      estimate.TablesTotal,
+		TablesCompleted:  estimate.TablesTotal,
+		BytesTotal:       estimate.BytesTotal,
+		BytesTransferred: estimate.BytesTotal,
+		LastSnapshotName: snapName,
 	})
 	fmt.Printf("Phase 5: Snapshot created: %s\n", snapName)
 
@@ -347,6 +454,39 @@ func (s *Syncer) InitialSync() error {
 	os.MkdirAll(s.DumpDir, 0755)
 	fmt.Println("Sync complete!")
 
+	return nil
+}
+
+func (s *Syncer) waitForReplicationHealthy(timeout time.Duration, maxLagSeconds int) error {
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		status, err := s.ReplicaStatus()
+		if err == nil {
+			err = status.SnapshotEligibility(maxLagSeconds)
+		}
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		time.Sleep(2 * time.Second)
+	}
+	return fmt.Errorf("replication did not become snapshot-eligible within %s: %w", timeout, lastErr)
+}
+
+func clearDirectoryContents(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return os.MkdirAll(dir, 0755)
+		}
+		return err
+	}
+	for _, entry := range entries {
+		if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -377,20 +517,30 @@ func (s *Syncer) TakeSnapshot() (string, error) {
 // branch.FormatSnapshotName and returns a SnapshotResult with replication
 // position. The SQL thread is always resumed, even if the ZFS snapshot fails.
 func (s *Syncer) TakeSnapshotV2() (*SnapshotResult, error) {
-	s.StopSQLThread()
-	s.FlushTables()
+	if err := s.StopSQLThread(); err != nil {
+		return nil, fmt.Errorf("stop replica SQL thread: %w", err)
+	}
+	if err := s.FlushTables(); err != nil {
+		_ = s.StartSQLThread()
+		return nil, fmt.Errorf("flush base replica: %w", err)
+	}
 
 	snapName := branch.FormatSnapshotName(time.Now())
 	name, err := s.ZFS.CreateSnapshot(snapName)
 
 	// Always resume the SQL thread, regardless of snapshot success.
-	s.StartSQLThread()
+	startErr := s.StartSQLThread()
 
 	if err != nil {
 		return nil, fmt.Errorf("create snapshot: %w", err)
 	}
+	if startErr != nil {
+		return nil, fmt.Errorf("resume replica SQL thread after snapshot %s: %w", name, startErr)
+	}
 
-	s.ZFS.PruneSnapshots(5)
+	// Retention is best-effort: snapshots with live branch clones cannot be
+	// destroyed. A maintenance failure must not hide a successful new snapshot.
+	_ = s.ZFS.PruneSnapshots(5)
 
 	return &SnapshotResult{
 		Name:     name,
@@ -399,27 +549,80 @@ func (s *Syncer) TakeSnapshotV2() (*SnapshotResult, error) {
 }
 
 // StopSQLThread stops the replica SQL thread.
-func (s *Syncer) StopSQLThread() {
-	exec.Command("mysql", "-h", "127.0.0.1", "-P", "3307", "-u", "root", "-e", "STOP REPLICA SQL_THREAD;").Run()
+func (s *Syncer) StopSQLThread() error {
+	return s.execBaseSQL("STOP REPLICA SQL_THREAD;")
 }
 
 // StartSQLThread resumes the replica SQL thread.
-func (s *Syncer) StartSQLThread() {
-	exec.Command("mysql", "-h", "127.0.0.1", "-P", "3307", "-u", "root", "-e", "START REPLICA SQL_THREAD;").Run()
+func (s *Syncer) StartSQLThread() error {
+	return s.execBaseSQL("START REPLICA SQL_THREAD;")
 }
 
 // FlushTables flushes tables and engine logs before snapshot.
-func (s *Syncer) FlushTables() {
-	exec.Command("mysql", "-h", "127.0.0.1", "-P", "3307", "-u", "root", "-e", "FLUSH TABLES; FLUSH ENGINE LOGS;").Run()
+func (s *Syncer) FlushTables() error {
+	return s.execBaseSQL("FLUSH TABLES; FLUSH ENGINE LOGS;")
+}
+
+func (s *Syncer) execBaseSQL(sql string) error {
+	if s.ExecBaseSQL != nil {
+		return s.ExecBaseSQL(sql)
+	}
+	cmd := exec.Command("mysql", "-h", "127.0.0.1", "-P", "3307", "-u", "root")
+	cmd.Stdin = strings.NewReader(sql + "\n")
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		detail := strings.TrimSpace(string(output))
+		if detail != "" {
+			return fmt.Errorf("mysql: %w: %s", err, detail)
+		}
+		return fmt.Errorf("mysql: %w", err)
+	}
+	return nil
 }
 
 // StartReplica issues START REPLICA to reconnect replication.
 func (s *Syncer) StartReplica() error {
-	cmd := exec.Command("mysql", "-h", "127.0.0.1", "-P", "3307", "-u", "root", "-e", "START REPLICA;")
-	if err := cmd.Run(); err != nil {
+	status, err := s.ReplicaStatus()
+	if err != nil {
+		return fmt.Errorf("read replica position before repair: %w", err)
+	}
+	cmd := exec.Command("mysql", "-h", "127.0.0.1", "-P", "3307", "-u", "root")
+	cmd.Stdin = strings.NewReader(s.replicationRepairSQL(status))
+	if output, err := cmd.CombinedOutput(); err != nil {
+		detail := strings.TrimSpace(string(output))
+		if detail != "" {
+			return fmt.Errorf("start replica: %w: %s", err, detail)
+		}
 		return fmt.Errorf("start replica: %w", err)
 	}
 	return nil
+}
+
+func (s *Syncer) replicationRepairSQL(status ReplicationStatus) string {
+	coordinates := ""
+	if status.BinlogFile != "" && status.BinlogPos > 0 {
+		coordinates = fmt.Sprintf(",\n  SOURCE_LOG_FILE = '%s',\n  SOURCE_LOG_POS = %d", status.BinlogFile, status.BinlogPos)
+	}
+	tlsVerification := ""
+	if s.Source.Endpoint.TLSCAFile != "" {
+		tlsVerification = fmt.Sprintf(",\n  SOURCE_SSL_VERIFY_SERVER_CERT = 1,\n  SOURCE_SSL_CA = '%s'", escapeMySQLString(s.Source.Endpoint.TLSCAFile))
+	}
+	return fmt.Sprintf(`STOP REPLICA;
+CHANGE REPLICATION SOURCE TO
+  SOURCE_HOST = '%s',
+  SOURCE_PORT = %d,
+  SOURCE_USER = '%s',
+  SOURCE_PASSWORD = '%s',
+  SOURCE_SSL = 1%s%s;
+START REPLICA;
+`,
+		escapeMySQLString(s.Source.Endpoint.Host),
+		s.Source.Endpoint.Port,
+		escapeMySQLString(s.Source.Replication.User),
+		escapeMySQLString(s.Source.Replication.Password),
+		tlsVerification,
+		coordinates,
+	)
 }
 
 type syncWorkEstimate struct {
@@ -473,21 +676,55 @@ WHERE table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 
 }
 
 func (s *Syncer) runSourceQuery(sql string) (string, error) {
-	cmd := exec.Command(
-		"mysql",
-		"-h", s.Source.Host,
-		"-P", strconv.Itoa(s.Source.Port),
-		"-u", s.Source.User,
-		"-p"+s.Source.Password,
+	args := []string{
+		"-h", s.Source.Endpoint.Host,
+		"-P", strconv.Itoa(s.Source.Endpoint.Port),
+		"-u", s.Source.Dump.User,
 		"--batch",
 		"--skip-column-names",
-		"-e", sql,
-	)
+	}
+	if s.Source.Endpoint.TLSCAFile != "" {
+		args = append(args, "--ssl-mode=VERIFY_IDENTITY", "--ssl-ca="+s.Source.Endpoint.TLSCAFile)
+	}
+	args = append(args, "-e", sql)
+	cmd := exec.Command("mysql", args...)
+	setMySQLPassword(cmd, s.Source.Dump.Password)
 	out, err := cmd.Output()
 	if err != nil {
 		return "", err
 	}
 	return string(out), nil
+}
+
+func setMySQLPassword(cmd *exec.Cmd, password string) {
+	if password == "" {
+		return
+	}
+	const prefix = "MYSQL_PWD="
+	env := make([]string, 0, len(os.Environ())+1)
+	for _, item := range os.Environ() {
+		if !strings.HasPrefix(item, prefix) {
+			env = append(env, item)
+		}
+	}
+	cmd.Env = append(env, prefix+password)
+}
+
+func (s *Syncer) replicationSourceSQL(binlogFile string, binlogPos int64) string {
+	return ChangeReplicationSourceSQL(ReplicationConfig{
+		Host:       s.Source.Endpoint.Host,
+		Port:       s.Source.Endpoint.Port,
+		User:       s.Source.Replication.User,
+		Password:   s.Source.Replication.Password,
+		BinlogFile: binlogFile,
+		BinlogPos:  binlogPos,
+		TLSCAFile:  s.Source.Endpoint.TLSCAFile,
+	})
+}
+
+func escapeMySQLString(value string) string {
+	value = strings.ReplaceAll(value, `\`, `\\`)
+	return strings.ReplaceAll(value, `'`, `\'`)
 }
 
 func (s *Syncer) monitorDumpProgress(estimate syncWorkEstimate, done <-chan struct{}) {

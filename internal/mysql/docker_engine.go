@@ -3,12 +3,11 @@ package mysql
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"time"
 
 	"github.com/docker/docker/api/types/container"
 	dockerclient "github.com/docker/docker/client"
-	"github.com/docker/go-connections/nat"
+	"github.com/docker/docker/errdefs"
 )
 
 type dockerEngine struct {
@@ -27,48 +26,25 @@ func NewDockerEngine(image, network string) (Engine, error) {
 
 func (e *dockerEngine) StartBranch(branchName string, dataDir string, port int, password string) (*BranchInstance, error) {
 	ctx := context.Background()
-	containerName := containerPrefix + branchName
-	serverID := port
+	containerName := ContainerName(branchName)
 
 	// Remove existing container if any
-	e.client.ContainerRemove(ctx, containerName, container.RemoveOptions{Force: true})
+	if err := e.client.ContainerRemove(ctx, containerName, container.RemoveOptions{Force: true}); err != nil && !errdefs.IsNotFound(err) {
+		return nil, fmt.Errorf("remove existing container: %w", err)
+	}
 
 	// Remove auto.cnf to force new server UUID
 	// This is handled by the caller (branch manager) before calling StartBranch
 
-	var envVars []string
-	if password != "" {
-		envVars = []string{fmt.Sprintf("MYSQL_ROOT_PASSWORD=%s", password)}
+	builder := NewEngine(e.image, e.network)
+	var containerCfg *container.Config
+	var hostCfg *container.HostConfig
+	if branchName == "base" {
+		containerCfg, hostCfg, containerName = builder.BaseContainerConfig(dataDir, port)
 	} else {
-		envVars = []string{"MYSQL_ALLOW_EMPTY_PASSWORD=1"}
+		containerCfg, hostCfg, containerName = builder.ContainerConfig(branchName, dataDir, port, password)
 	}
-
-	containerCfg := &container.Config{
-		Image: e.image,
-		Env:   envVars,
-		Cmd: []string{
-			"--innodb-file-per-table=1",
-			fmt.Sprintf("--server-id=%d", serverID),
-			"--skip-log-bin",
-			"--skip-replica-start",
-		},
-		ExposedPorts: nat.PortSet{
-			"3306/tcp": struct{}{},
-		},
-	}
-
-	hostCfg := &container.HostConfig{
-		Binds: []string{
-			fmt.Sprintf("%s:/var/lib/mysql", dataDir),
-		},
-		PortBindings: nat.PortMap{
-			"3306/tcp": []nat.PortBinding{
-				{HostIP: "0.0.0.0", HostPort: strconv.Itoa(port)},
-			},
-		},
-		NetworkMode: container.NetworkMode(e.network),
-		RestartPolicy: container.RestartPolicy{Name: "no"},
-	}
+	hostCfg.NetworkMode = container.NetworkMode(e.network)
 
 	resp, err := e.client.ContainerCreate(ctx, containerCfg, hostCfg, nil, nil, containerName)
 	if err != nil {
@@ -80,13 +56,16 @@ func (e *dockerEngine) StartBranch(branchName string, dataDir string, port int, 
 	}
 
 	// Wait for MySQL to be ready
-	if err := e.waitForReady(branchName, 30*time.Second); err != nil {
+	if err := e.waitForReady(branchName, password, 30*time.Second); err != nil {
 		return nil, fmt.Errorf("mysql not ready: %w", err)
 	}
 
 	// Ensure root@% exists with the correct password so branches accept
 	// connections from outside the Docker container.
-	e.ensureRemoteRoot(branchName, password)
+	if err := e.ensureRemoteRoot(branchName, password); err != nil {
+		_ = e.client.ContainerRemove(ctx, containerName, container.RemoveOptions{Force: true})
+		return nil, fmt.Errorf("provision branch credential: %w", err)
+	}
 
 	return &BranchInstance{
 		Name:        branchName,
@@ -102,8 +81,13 @@ func (e *dockerEngine) StopBranch(branchName string) error {
 	ctx := context.Background()
 	containerName := containerPrefix + branchName
 	timeout := 10
-	e.client.ContainerStop(ctx, containerName, container.StopOptions{Timeout: &timeout})
-	return e.client.ContainerRemove(ctx, containerName, container.RemoveOptions{})
+	if err := e.client.ContainerStop(ctx, containerName, container.StopOptions{Timeout: &timeout}); err != nil && !errdefs.IsNotFound(err) {
+		return fmt.Errorf("container stop: %w", err)
+	}
+	if err := e.client.ContainerRemove(ctx, containerName, container.RemoveOptions{}); err != nil && !errdefs.IsNotFound(err) {
+		return fmt.Errorf("container remove: %w", err)
+	}
+	return nil
 }
 
 func (e *dockerEngine) IsReady(branchName string) bool {
@@ -149,34 +133,23 @@ func (e *dockerEngine) ListContainers(prefix string) ([]ContainerInfo, error) {
 	return result, nil
 }
 
-func (e *dockerEngine) waitForReady(branchName string, timeout time.Duration) error {
+func (e *dockerEngine) waitForReady(branchName, password string, timeout time.Duration) error {
 	ctx := context.Background()
 	containerName := containerPrefix + branchName
 	deadline := time.Now().Add(timeout)
 
 	for time.Now().Before(deadline) {
-		execCfg := container.ExecOptions{
-			Cmd:          []string{"mysqladmin", "ping", "-h", "127.0.0.1", "--silent"},
-			AttachStdout: true,
-			AttachStderr: true,
+		passwords := []string{password}
+		if password != "" {
+			passwords = append(passwords, "")
 		}
-		exec, err := e.client.ContainerExecCreate(ctx, containerName, execCfg)
-		if err == nil {
-			inspectResp, err := e.client.ContainerExecInspect(ctx, exec.ID)
-			// If we can create the exec, try to start and inspect it
-			if err == nil {
-				_ = inspectResp
-				// Try to actually run it
-				if attachErr := e.client.ContainerExecStart(ctx, exec.ID, container.ExecStartOptions{}); attachErr == nil {
-					// Check if it succeeded
-					for i := 0; i < 5; i++ {
-						time.Sleep(200 * time.Millisecond)
-						inspect, err := e.client.ContainerExecInspect(ctx, exec.ID)
-						if err == nil && !inspect.Running && inspect.ExitCode == 0 {
-							return nil
-						}
-					}
-				}
+		for _, candidate := range passwords {
+			execCfg := container.ExecOptions{Cmd: []string{"mysqladmin", "ping", "-h", "127.0.0.1", "--silent"}}
+			if candidate != "" {
+				execCfg.Env = []string{"MYSQL_PWD=" + candidate}
+			}
+			if err := e.runContainerExec(ctx, containerName, execCfg, 2*time.Second); err == nil {
+				return nil
 			}
 		}
 		time.Sleep(500 * time.Millisecond)
@@ -186,7 +159,7 @@ func (e *dockerEngine) waitForReady(branchName string, timeout time.Duration) er
 
 // ensureRemoteRoot creates root@% with the given password so branches accept
 // connections from outside the Docker container.
-func (e *dockerEngine) ensureRemoteRoot(branchName string, password string) {
+func (e *dockerEngine) ensureRemoteRoot(branchName string, password string) error {
 	ctx := context.Background()
 	containerName := containerPrefix + branchName
 
@@ -202,22 +175,46 @@ func (e *dockerEngine) ensureRemoteRoot(branchName string, password string) {
 		password, password, password,
 	)
 
-	execCfg := container.ExecOptions{
-		Cmd:          []string{"mysql", "-u", "root", "-e", sql},
-		AttachStdout: true,
-		AttachStderr: true,
+	passwords := []string{password}
+	if password != "" {
+		passwords = append(passwords, "")
 	}
-	exec, err := e.client.ContainerExecCreate(ctx, containerName, execCfg)
-	if err != nil {
-		return
-	}
-	e.client.ContainerExecStart(ctx, exec.ID, container.ExecStartOptions{})
-	// Wait briefly for completion
-	for i := 0; i < 10; i++ {
-		time.Sleep(200 * time.Millisecond)
-		inspect, err := e.client.ContainerExecInspect(ctx, exec.ID)
-		if err == nil && !inspect.Running {
-			return
+	var lastErr error
+	for _, currentPassword := range passwords {
+		execCfg := container.ExecOptions{Cmd: []string{"mysql", "-u", "root", "-e", sql}}
+		if currentPassword != "" {
+			execCfg.Env = []string{"MYSQL_PWD=" + currentPassword}
+		}
+		if err := e.runContainerExec(ctx, containerName, execCfg, 10*time.Second); err == nil {
+			return nil
+		} else {
+			lastErr = err
 		}
 	}
+	return lastErr
+}
+
+func (e *dockerEngine) runContainerExec(ctx context.Context, containerName string, cfg container.ExecOptions, timeout time.Duration) error {
+	created, err := e.client.ContainerExecCreate(ctx, containerName, cfg)
+	if err != nil {
+		return err
+	}
+	if err := e.client.ContainerExecStart(ctx, created.ID, container.ExecStartOptions{}); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		inspect, err := e.client.ContainerExecInspect(ctx, created.ID)
+		if err != nil {
+			return err
+		}
+		if !inspect.Running {
+			if inspect.ExitCode != 0 {
+				return fmt.Errorf("container exec exited with status %d", inspect.ExitCode)
+			}
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("container exec timed out after %s", timeout)
 }

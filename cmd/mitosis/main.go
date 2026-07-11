@@ -81,11 +81,13 @@ func buildRootCmd() *cobra.Command {
 
 	root.AddCommand(createCmd())
 	root.AddCommand(connectCmd())
+	root.AddCommand(execCmd())
 	root.AddCommand(diffCmd())
 	root.AddCommand(verifyCmd())
 	root.AddCommand(deleteCmd())
 	root.AddCommand(listCmd())
 	root.AddCommand(statusCmd())
+	root.AddCommand(configureCmd())
 	root.AddCommand(versionCmd())
 	root.AddCommand(adminCmd())
 
@@ -165,6 +167,41 @@ func getClientConfig() *config.ClientConfig {
 	return clientCfg
 }
 
+type branchTunnel interface {
+	Start() error
+	Stop() error
+	LocalEndpoint() (string, int)
+}
+
+func newBranchTunnel(tc *config.TunnelConfig, remotePort int) (branchTunnel, error) {
+	remoteHost := tc.RemoteHost
+	if remoteHost == "" {
+		remoteHost = "127.0.0.1"
+	}
+	if tc.Transport == "ssm" {
+		return tunnel.NewSSMTunnel(
+			tc.LocalHost,
+			remoteHost,
+			remotePort,
+			tc.InstanceID,
+			tc.AWSRegion,
+			tc.AWSProfile,
+		)
+	}
+	tun, err := tunnel.NewTunnel(
+		tc.LocalHost,
+		remoteHost,
+		remotePort,
+		tc.SSHUser,
+		tc.SSHHost,
+	)
+	if err != nil {
+		return nil, err
+	}
+	tun.IdentityFile = tc.IdentityFile
+	return tun, nil
+}
+
 func branchCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "branch",
@@ -186,6 +223,7 @@ func branchCmd() *cobra.Command {
 func branchCreateCmd() *cobra.Command {
 	var fromSnapshot string
 	var ttl string
+	var allowStale bool
 	cmd := &cobra.Command{
 		Use:   "create [name]",
 		Short: "Create a new database branch",
@@ -208,7 +246,10 @@ func branchCreateCmd() *cobra.Command {
 				name = fmt.Sprintf("branch-%04x", rand.Intn(0xFFFF))
 			}
 
-			b, err := c.CreateBranch(name, fromSnapshot, ttl)
+			b, err := c.CreateBranchWithOptions(name, fromSnapshot, client.CreateBranchOptions{
+				TTL:        ttl,
+				AllowStale: allowStale,
+			})
 			if err != nil {
 				return err
 			}
@@ -228,7 +269,7 @@ func branchCreateCmd() *cobra.Command {
 			}
 
 			fmt.Fprintf(cmd.OutOrStdout(), "Branch %q created\n\n", b.Name)
-			fmt.Fprintf(cmd.OutOrStdout(), "  DSN:        %s\n", preferredDSN(b.DSN, b.ConnectionString))
+			fmt.Fprintf(cmd.OutOrStdout(), "  DSN:        %s\n", redactDSN(preferredDSN(b.DSN, b.ConnectionString)))
 			fmt.Fprintf(cmd.OutOrStdout(), "  Snapshot:   %s", firstNonEmpty(b.Snapshot, "unknown"))
 			if b.SnapshotAgeSeconds > 0 {
 				fmt.Fprintf(cmd.OutOrStdout(), " (%s old)", formatAgeSeconds(b.SnapshotAgeSeconds))
@@ -245,6 +286,7 @@ func branchCreateCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&fromSnapshot, "from", "", "create from specific snapshot")
 	cmd.Flags().StringVar(&ttl, "ttl", "", "set a TTL for the branch (for example: 24h); use 0 to exempt it from the default TTL")
+	cmd.Flags().BoolVar(&allowStale, "allow-stale", false, "allow creation from a snapshot outside the freshness policy")
 	return cmd
 }
 
@@ -338,6 +380,13 @@ func branchConnectCmd() *cobra.Command {
 			}
 
 			clientCfg := getClientConfig()
+			useTunnel = useTunnel || (clientCfg != nil && clientCfg.Connect.Tunnel.Enabled)
+			if useTunnel && urlOnly {
+				return &cliError{
+					Message: "connect --url cannot return a temporary tunneled URL",
+					Hint:    "use `mitosis exec <branch> -- <command>` so the tunnel lives for the child process",
+				}
+			}
 
 			// Apply connect.host override if configured
 			if clientCfg != nil && clientCfg.Connect.Host != "" {
@@ -348,27 +397,20 @@ func branchConnectCmd() *cobra.Command {
 			}
 
 			// --tunnel: start SSH tunnel and rewrite host/port
-			var tun *tunnel.Tunnel
+			var tun branchTunnel
 			if useTunnel {
 				tunCfg, err := resolveTunnelConfig(clientCfg)
 				if err != nil {
 					return err
 				}
 
-				tun, err = tunnel.NewTunnel(
-					tunCfg.LocalHost,
-					info.Host,
-					int(info.Port),
-					tunCfg.SSHUser,
-					tunCfg.SSHHost,
-				)
+				tun, err = newBranchTunnel(tunCfg, int(info.Port))
 				if err != nil {
 					return fmt.Errorf("create tunnel: %w", err)
 				}
 
 				if !quietOut && !jsonOut {
-					fmt.Fprintf(cmd.ErrOrStderr(), "Starting SSH tunnel to %s:%.0f via %s@%s ...\n",
-						info.Host, info.Port, tunCfg.SSHUser, tunCfg.SSHHost)
+					fmt.Fprintf(cmd.ErrOrStderr(), "Starting %s tunnel to branch %s ...\n", tunCfg.Transport, info.Name)
 				}
 
 				if err := tun.Start(); err != nil {
@@ -377,10 +419,11 @@ func branchConnectCmd() *cobra.Command {
 				defer tun.Stop()
 
 				// Rewrite info to use the tunnel's local endpoint
-				info.Host = tun.LocalHost
-				info.Port = float64(tun.LocalPort)
+				localHost, localPort := tun.LocalEndpoint()
+				info.Host = localHost
+				info.Port = float64(localPort)
 				info.ConnectionString = fmt.Sprintf("mysql://%s:%s@%s:%d",
-					info.Username, info.Password, tun.LocalHost, tun.LocalPort)
+					info.Username, info.Password, localHost, localPort)
 				info.DSN = info.ConnectionString
 			}
 
@@ -416,7 +459,7 @@ func branchConnectCmd() *cobra.Command {
 				return nil
 			}
 			maskedPassword := maskPassword(info.Password)
-			fmt.Fprintf(cmd.OutOrStdout(), "  DSN:       %s\n", preferredDSN(info.DSN, info.ConnectionString))
+			fmt.Fprintf(cmd.OutOrStdout(), "  DSN:       %s\n", redactDSN(preferredDSN(info.DSN, info.ConnectionString)))
 			fmt.Fprintf(cmd.OutOrStdout(), "  Username:  %s\n", info.Username)
 			fmt.Fprintf(cmd.OutOrStdout(), "  Password:  %s\n\n", maskedPassword)
 			fmt.Fprintf(cmd.OutOrStdout(), "  Reveal password:  mitosis connect %s --url\n", args[0])
@@ -433,7 +476,6 @@ func branchConnectCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&shell, "shell", false, "open mysql CLI directly via --defaults-extra-file")
 	cmd.Flags().BoolVar(&useTunnel, "tunnel", false, "establish SSH tunnel to branch port")
-	_ = cmd.Flags().MarkHidden("tunnel")
 	return cmd
 }
 
@@ -444,6 +486,15 @@ func resolveTunnelConfig(clientCfg *config.ClientConfig) (*config.TunnelConfig, 
 		return nil, fmt.Errorf("--tunnel requires a v1 client config with connect.tunnel settings")
 	}
 	tc := &clientCfg.Connect.Tunnel
+	if tc.Transport == "ssm" {
+		if tc.InstanceID == "" {
+			return nil, fmt.Errorf("SSM tunnel requires connect.tunnel.instance_id in client config")
+		}
+		return tc, nil
+	}
+	if tc.Transport != "" && tc.Transport != "ssh" {
+		return nil, fmt.Errorf("unsupported tunnel transport %q", tc.Transport)
+	}
 	if tc.SSHUser == "" || tc.SSHHost == "" {
 		return nil, fmt.Errorf("--tunnel requires connect.tunnel.ssh_user and connect.tunnel.ssh_host in client config")
 	}
@@ -456,6 +507,25 @@ func maskPassword(password string) string {
 		return strings.Repeat("*", len(password))
 	}
 	return password[:4] + strings.Repeat("*", len(password)-4)
+}
+
+func redactDSN(dsn string) string {
+	schemeEnd := strings.Index(dsn, "://")
+	if schemeEnd < 0 {
+		return dsn
+	}
+	userinfoStart := schemeEnd + 3
+	at := strings.LastIndex(dsn[userinfoStart:], "@")
+	if at < 0 {
+		return dsn
+	}
+	at += userinfoStart
+	colon := strings.Index(dsn[userinfoStart:at], ":")
+	if colon < 0 {
+		return dsn
+	}
+	colon += userinfoStart
+	return dsn[:colon+1] + "****" + dsn[at:]
 }
 
 // execMySQLShell creates a temporary defaults file with credentials and execs into mysql.
@@ -740,6 +810,9 @@ func formatAgeSeconds(seconds int64) string {
 
 func deriveSystemHealth(status map[string]any) string {
 	if running, ok := status["replication_running"].(bool); ok && !running {
+		return "unhealthy"
+	}
+	if stale, ok := status["snapshot_stale"].(bool); ok && stale {
 		return "unhealthy"
 	}
 

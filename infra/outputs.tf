@@ -1,7 +1,7 @@
 locals {
   mitosis_host       = coalesce(aws_instance.mitosis.public_ip, aws_instance.mitosis.private_ip)
   install_script_ref = var.mitosis_version == "latest" ? "main" : var.mitosis_version
-  install_script_url = "https://api.github.com/repos/butterball04/mitosis/contents/scripts/install.sh?ref=${local.install_script_ref}"
+  install_script_url = "https://raw.githubusercontent.com/butterball04/mitosis/${local.install_script_ref}/scripts/install.sh"
 }
 
 output "instance_id" {
@@ -30,18 +30,28 @@ output "security_group_id" {
 }
 
 output "ssh_command" {
-  description = "SSH command to connect"
-  value       = "ssh -i ~/.ssh/${var.key_name}.pem ubuntu@${local.mitosis_host}"
+  description = "Optional SSH break-glass command"
+  value       = var.key_name == null ? null : "ssh -i ~/.ssh/${var.key_name}.pem ubuntu@${local.mitosis_host}"
+}
+
+output "ssm_session_command" {
+  description = "Default operator session command"
+  value       = "aws ssm start-session --region ${var.aws_region} --target ${aws_instance.mitosis.id}"
+}
+
+output "ssm_api_tunnel_command" {
+  description = "Forward localhost:18400 to the private Mitosis API"
+  value       = "aws ssm start-session --region ${var.aws_region} --target ${aws_instance.mitosis.id} --document-name AWS-StartPortForwardingSessionToRemoteHost --parameters host=127.0.0.1,portNumber=8400,localPortNumber=18400"
 }
 
 output "install_command" {
   description = "Command to install mitosis on the host after SSH"
-  value       = "curl -fsSL -H \"Authorization: token <token>\" -H \"Accept: application/vnd.github.raw\" ${local.install_script_url} | sudo env GITHUB_TOKEN=<token> VERSION=${var.mitosis_version} sh"
+  value       = "curl -fsSL ${local.install_script_url} | sudo env VERSION=${var.mitosis_version} sh"
 }
 
 output "setup_command" {
   description = "Guided setup command to run after installing mitosis"
-  value       = "sudo mitosis setup --advertise-address ${local.mitosis_host}"
+  value       = "sudo mitosis admin connector add --advertise-address ${local.mitosis_host}"
 }
 
 output "api_url" {
@@ -52,14 +62,14 @@ output "api_url" {
 output "next_steps" {
   description = "Suggested post-apply commands to finish provisioning"
   value       = <<-EOT
-1. SSH into the host:
-   ssh -i ~/.ssh/${var.key_name}.pem ubuntu@${local.mitosis_host}
+1. Open a private operator session:
+   aws ssm start-session --region ${var.aws_region} --target ${aws_instance.mitosis.id}
 
-2. Install mitosis:
-   curl -fsSL -H "Authorization: token <token>" -H "Accept: application/vnd.github.raw" ${local.install_script_url} | sudo env GITHUB_TOKEN=<token> VERSION=${var.mitosis_version} sh
+2. Mitosis is installed by cloud-init. Inspect setup if needed:
+   sudo tail -n 200 /var/log/mitosis-setup.log
 
 3. Run guided setup:
-   sudo mitosis setup --advertise-address ${local.mitosis_host}
+   sudo mitosis admin connector add --advertise-address ${local.mitosis_host}
 
 4. Share the API URL with clients after setup:
    https://${local.mitosis_host}:8400

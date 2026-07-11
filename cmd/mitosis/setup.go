@@ -44,20 +44,21 @@ type setupConnectionInfo struct {
 
 func setupCmd() *cobra.Command {
 	var (
-		nonInteractive bool
-		sourceHost     string
-		sourcePort     int
-		adminUser      string
-		adminPassword  string
-		advertiseAddr  string
-		zfsPool        string
-		apiPort        int
-		portRangeStart int
-		portRangeEnd   int
-		dataDir        string
-		connectMode    string
-		sshUser        string
-		sshHost        string
+		nonInteractive       bool
+		sourceHost           string
+		sourcePort           int
+		adminUser            string
+		adminPassword        string
+		advertiseAddr        string
+		zfsPool              string
+		apiPort              int
+		portRangeStart       int
+		portRangeEnd         int
+		dataDir              string
+		connectMode          string
+		sshUser              string
+		sshHost              string
+		provisionSourceUsers bool
 	)
 
 	cmd := &cobra.Command{
@@ -72,6 +73,12 @@ Use --non-interactive with flags for scripted/automated setup.`,
   mitosis setup --non-interactive --source-host db.example --admin-user admin --admin-password secret
 `),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if !provisionSourceUsers {
+				return &cliError{
+					Message: "legacy source-user provisioning requires --provision-source-users",
+					Hint:    "recommended: use `mitosis admin source grants` for DBA review, then `mitosis admin source configure` with existing secret references",
+				}
+			}
 			if (jsonOut || quietOut) && !nonInteractive {
 				return &cliError{
 					Message: "setup requires --non-interactive when used with --json or --quiet",
@@ -400,6 +407,7 @@ Use --non-interactive with flags for scripted/automated setup.`,
 	cmd.Flags().StringVar(&connectMode, "connect-mode", "", "team connect mode: direct or tunnel (default: direct)")
 	cmd.Flags().StringVar(&sshUser, "ssh-user", "", "SSH bastion user (for tunnel mode)")
 	cmd.Flags().StringVar(&sshHost, "ssh-host", "", "SSH bastion host (for tunnel mode)")
+	cmd.Flags().BoolVar(&provisionSourceUsers, "provision-source-users", false, "explicitly allow the legacy wizard to create or recreate source users")
 
 	return cmd
 }

@@ -32,11 +32,15 @@ type Proxy struct {
 	config   Config
 	resolver BranchResolver
 
-	listener net.Listener
-	wg       sync.WaitGroup
+	listenerMu sync.RWMutex
+	listener   net.Listener
+	listenAddr net.Addr
+	wg         sync.WaitGroup
 
 	nextConnectionID atomic.Uint32
 	activeConns      atomic.Int64
+	branchMu         sync.RWMutex
+	branchConns      map[string]int64
 }
 
 // New creates a new proxy instance.
@@ -58,17 +62,25 @@ func New(cfg Config, resolver BranchResolver) *Proxy {
 	}
 
 	return &Proxy{
-		config:   cfg,
-		resolver: resolver,
+		config:      cfg,
+		resolver:    resolver,
+		branchConns: make(map[string]int64),
 	}
+}
+
+// ActiveConnectionsForBranch returns the number of sessions currently routed
+// to a branch, including sessions that are resuming or authenticating.
+func (p *Proxy) ActiveConnectionsForBranch(branchName string) int64 {
+	p.branchMu.RLock()
+	defer p.branchMu.RUnlock()
+	return p.branchConns[branchName]
 }
 
 // Addr returns the bound listener address once ListenAndServe has started.
 func (p *Proxy) Addr() net.Addr {
-	if p.listener == nil {
-		return nil
-	}
-	return p.listener.Addr()
+	p.listenerMu.RLock()
+	defer p.listenerMu.RUnlock()
+	return p.listenAddr
 }
 
 // ActiveConnections returns the current count of open proxied connections.
@@ -82,7 +94,10 @@ func (p *Proxy) ListenAndServe(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	p.listenerMu.Lock()
 	p.listener = ln
+	p.listenAddr = ln.Addr()
+	p.listenerMu.Unlock()
 
 	shutdownDone := make(chan struct{})
 	go func() {
@@ -151,6 +166,17 @@ func (p *Proxy) handleConnection(ctx context.Context, clientConn net.Conn) error
 		_, _ = clientConn.Write(errPacket(clientPacket[3]+1, mysqlErrAccessDenied, err.Error()))
 		return err
 	}
+	p.branchMu.Lock()
+	p.branchConns[branchName]++
+	p.branchMu.Unlock()
+	defer func() {
+		p.branchMu.Lock()
+		p.branchConns[branchName]--
+		if p.branchConns[branchName] <= 0 {
+			delete(p.branchConns, branchName)
+		}
+		p.branchMu.Unlock()
+	}()
 
 	backendAddr, err := p.resolver.ResolveBranch(ctx, branchName)
 	if err != nil {

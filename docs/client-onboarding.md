@@ -1,5 +1,9 @@
 # Client Onboarding: Current State & Improvements
 
+> Historical planning document. The implemented production-safe workflow is
+> documented in [getting-started.md](getting-started.md); commands and gaps below
+> describe the pre-v0.3 state and must not be used as an operator runbook.
+
 ## Current Setup Flow
 
 Today, onboarding a client to mitosis requires two personas: **us (the infra operator)** setting up the server, and **the client's developers** using branches. Here's the full flow with every step and friction point documented.

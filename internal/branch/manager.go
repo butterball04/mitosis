@@ -47,13 +47,22 @@ type CreateOptions struct {
 }
 
 type Manager struct {
-	zfs      zfs.Manager
-	runtime  connector.BranchRuntime
-	config   ManagerConfig
-	branches map[string]*Branch
-	sync     SyncState
-	mu       sync.RWMutex
-	portPool *PortPool
+	zfs               zfs.Manager
+	runtime           connector.BranchRuntime
+	config            ManagerConfig
+	branches          map[string]*Branch
+	sync              SyncState
+	mu                sync.RWMutex
+	portPool          *PortPool
+	activeConnections func(string) int64
+}
+
+// SetActiveConnectionCounter installs the proxy-owned per-branch connection
+// counter used by idle suspension. Passing nil restores the runtime fallback.
+func (mgr *Manager) SetActiveConnectionCounter(counter func(string) int64) {
+	mgr.mu.Lock()
+	mgr.activeConnections = counter
+	mgr.mu.Unlock()
 }
 
 func NewManager(z zfs.Manager, runtime connector.BranchRuntime, cfg ManagerConfig) *Manager {
@@ -209,8 +218,14 @@ func (mgr *Manager) Delete(name string) error {
 		return nil
 	}
 
-	mgr.runtime.DeleteBranch(context.TODO(), name)
-	mgr.zfs.DestroyBranch(name)
+	if err := mgr.runtime.DeleteBranch(context.TODO(), name); err != nil {
+		mgr.mu.Unlock()
+		return fmt.Errorf("delete branch runtime: %w", err)
+	}
+	if err := mgr.zfs.DestroyBranch(name); err != nil {
+		mgr.mu.Unlock()
+		return fmt.Errorf("destroy branch storage: %w", err)
+	}
 	mgr.portPool.Release(b.Port)
 	delete(mgr.branches, name)
 	mgr.mu.Unlock()
@@ -462,19 +477,27 @@ func (mgr *Manager) checkIdleBranches() bool {
 		if b.ActualStatus != "running" {
 			continue
 		}
-		if mgr.runtime == nil {
-			continue
-		}
-		active, err := mgr.runtime.GetActiveConnections(context.TODO(), name, b.Port)
-		if err != nil {
-			continue
+		active := 0
+		if mgr.activeConnections != nil {
+			active = int(mgr.activeConnections(name))
+		} else {
+			if mgr.runtime == nil {
+				continue
+			}
+			var err error
+			active, err = mgr.runtime.GetActiveConnections(context.TODO(), name, b.Port)
+			if err != nil {
+				continue
+			}
 		}
 		if active == 0 {
 			if b.LastActivity.IsZero() {
 				b.LastActivity = time.Now()
 			}
 			if time.Since(b.LastActivity) > time.Duration(mgr.config.IdleTimeoutMinutes)*time.Minute {
-				mgr.runtime.SuspendBranch(context.TODO(), name)
+				if err := mgr.runtime.SuspendBranch(context.TODO(), name); err != nil {
+					continue
+				}
 				b.DesiredStatus = "suspended"
 				b.ActualStatus = "suspended"
 				changed = true

@@ -54,7 +54,7 @@ func (e *engine) ContainerConfig(branchName string, dataDir string, port int, pa
 		},
 		PortBindings: nat.PortMap{
 			"3306/tcp": []nat.PortBinding{
-				{HostIP: "0.0.0.0", HostPort: strconv.Itoa(port)},
+				{HostIP: "127.0.0.1", HostPort: strconv.Itoa(port)},
 			},
 		},
 		RestartPolicy: container.RestartPolicy{Name: "no"},
@@ -79,7 +79,15 @@ func (e *engine) BaseContainerConfig(dataDir string, port int) (*container.Confi
 			"--read-only=1",
 			"--super-read-only=0",
 			"--relay-log=mitosis-relay",
-			"--log-slave-updates=1",
+			"--log-bin=mitosis-bin",
+			"--gtid-mode=ON",
+			"--enforce-gtid-consistency=ON",
+			"--log-replica-updates=ON",
+			"--replicate-wild-ignore-table=mysql.%",
+			"--replicate-wild-ignore-table=sys.%",
+			"--replicate-wild-ignore-table=performance_schema.%",
+			"--replicate-wild-ignore-table=information_schema.%",
+			"--skip-replica-start",
 		},
 		ExposedPorts: nat.PortSet{
 			"3306/tcp": struct{}{},
@@ -92,7 +100,7 @@ func (e *engine) BaseContainerConfig(dataDir string, port int) (*container.Confi
 		},
 		PortBindings: nat.PortMap{
 			"3306/tcp": []nat.PortBinding{
-				{HostIP: "0.0.0.0", HostPort: strconv.Itoa(port)},
+				{HostIP: "127.0.0.1", HostPort: strconv.Itoa(port)},
 			},
 		},
 		RestartPolicy: container.RestartPolicy{

@@ -8,15 +8,19 @@ import (
 
 func TestSSHArgs(t *testing.T) {
 	tun := &Tunnel{
-		LocalHost:  "127.0.0.1",
-		LocalPort:  13306,
-		RemoteHost: "10.0.1.50",
-		RemotePort: 4001,
-		SSHUser:    "ubuntu",
-		SSHHost:    "bastion.example.internal",
+		LocalHost:    "127.0.0.1",
+		LocalPort:    13306,
+		RemoteHost:   "10.0.1.50",
+		RemotePort:   4001,
+		SSHUser:      "ubuntu",
+		SSHHost:      "bastion.example.internal",
+		IdentityFile: "/home/dev/.ssh/mitosis.pem",
 	}
 
 	args := tun.SSHArgs()
+	if len(args) < 2 || args[0] != "-i" || args[1] != "/home/dev/.ssh/mitosis.pem" {
+		t.Fatalf("SSHArgs() = %v, want identity file first", args)
+	}
 
 	// Should contain -N (no remote command)
 	found := false
@@ -79,6 +83,29 @@ func TestSSHArgs_DifferentParams(t *testing.T) {
 	if last != "deploy@jump.corp.net" {
 		t.Errorf("SSHArgs() last arg = %q, want %q", last, "deploy@jump.corp.net")
 	}
+}
+
+func TestSSHArgsFormatsIPv6Forward(t *testing.T) {
+	tun := &Tunnel{
+		LocalHost:  "::1",
+		LocalPort:  13306,
+		RemoteHost: "fd00::10",
+		RemotePort: 3306,
+		SSHUser:    "ubuntu",
+		SSHHost:    "bastion.example.internal",
+	}
+
+	args := tun.SSHArgs()
+	want := "[::1]:13306:[fd00::10]:3306"
+	for i, arg := range args {
+		if arg == "-L" && i+1 < len(args) {
+			if args[i+1] != want {
+				t.Fatalf("forward = %q, want %q", args[i+1], want)
+			}
+			return
+		}
+	}
+	t.Fatal("SSHArgs() missing -L")
 }
 
 func TestFindFreePort(t *testing.T) {

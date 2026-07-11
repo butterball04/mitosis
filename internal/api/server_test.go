@@ -272,6 +272,67 @@ func TestCreateBranchEndpoint(t *testing.T) {
 	}
 }
 
+func TestCreateBranchBlockedWhenReplicationStopped(t *testing.T) {
+	ts, mgr, sh := newTestServerWithSync(t)
+	defer ts.Close()
+	sh.state = branch.SyncState{
+		Phase:                 branch.SyncPhaseReady,
+		ReplicationRunning:    false,
+		ReplicationCheckedAt:  time.Now(),
+		ReplicationLagSeconds: nil,
+	}
+
+	resp := doRequest(t, "POST", ts.URL+"/api/v1/branches", `{"name":"blocked"}`, "test-token")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusConflict)
+	}
+	result := parseErrorResponse(t, resp)
+	errorBody := result["error"].(map[string]any)
+	if errorBody["code"] != "replication_unhealthy" {
+		t.Fatalf("error.code = %v, want replication_unhealthy", errorBody["code"])
+	}
+	branches, err := mgr.List()
+	if err != nil || len(branches) != 0 {
+		t.Fatalf("branches after rejected create = %d, err=%v", len(branches), err)
+	}
+}
+
+func TestCreateBranchBlockedWhenLatestSnapshotIsStale(t *testing.T) {
+	z := newMockZFS()
+	z.snapshots = []zfs.Snapshot{{
+		Name:    "mitosis-pool/base@snap-stale",
+		Created: time.Now().Add(-2 * time.Hour),
+	}}
+	mgr := branch.NewManager(z, newMockRuntime(), branch.ManagerConfig{PortRangeStart: 4001, PortRangeEnd: 4010, MaxBranches: 10})
+	lag := 0
+	sh := &mockSyncHandler{state: branch.SyncState{
+		Phase:                 branch.SyncPhaseReady,
+		ReplicationRunning:    true,
+		ReplicationLagSeconds: &lag,
+		ReplicationCheckedAt:  time.Now(),
+	}}
+	ts := httptest.NewServer(api.NewRouter(
+		mgr,
+		"test-token",
+		api.WithSyncHandler(sh),
+		api.WithDiffConfig(api.DiffConfig{SnapshotIntervalMinutes: 30}),
+	))
+	defer ts.Close()
+
+	resp := doRequest(t, "POST", ts.URL+"/api/v1/branches", `{"name":"blocked-stale"}`, "test-token")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusConflict)
+	}
+	result := parseErrorResponse(t, resp)
+	errorBody := result["error"].(map[string]any)
+	if errorBody["code"] != "snapshot_too_stale" {
+		t.Fatalf("error.code = %v", errorBody["code"])
+	}
+}
+
 func TestCreateBranchEndpointAcceptsTTL(t *testing.T) {
 	ts := newTestServer(t)
 	defer ts.Close()
@@ -890,6 +951,114 @@ func TestStatusEndpointIncludesSyncPhase(t *testing.T) {
 	}
 	if result["branches_total"] != float64(0) {
 		t.Errorf("branches_total = %v, want 0", result["branches_total"])
+	}
+}
+
+func TestStatusEndpointIncludesReplicationHealth(t *testing.T) {
+	ts, _, sh := newTestServerWithSync(t)
+	defer ts.Close()
+	lag := 4
+	checkedAt := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	sh.state = branch.SyncState{
+		Phase:                 branch.SyncPhaseReady,
+		ReplicationRunning:    true,
+		ReplicationLagSeconds: &lag,
+		ReplicationCheckedAt:  checkedAt,
+	}
+
+	resp := doRequest(t, "GET", ts.URL+"/api/v1/status", "", "test-token")
+	defer resp.Body.Close()
+
+	var result map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	if result["replication_running"] != true {
+		t.Errorf("replication_running = %v, want true", result["replication_running"])
+	}
+	if result["replication_lag_seconds"] != float64(4) {
+		t.Errorf("replication_lag_seconds = %v, want 4", result["replication_lag_seconds"])
+	}
+	if result["replication_checked_at"] != checkedAt.Format(time.RFC3339) {
+		t.Errorf("replication_checked_at = %v", result["replication_checked_at"])
+	}
+}
+
+func TestStatusEndpointUsesZFSCreationTimeForLegacySnapshotName(t *testing.T) {
+	created := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	z := newMockZFS()
+	z.snapshots = []zfs.Snapshot{{
+		Name:    "mitosis-pool/base@snap-init",
+		Created: created,
+	}}
+	mgr := branch.NewManager(z, newMockRuntime(), branch.ManagerConfig{
+		PortRangeStart: 4001,
+		PortRangeEnd:   4010,
+		MaxBranches:    10,
+	})
+	sh := &mockSyncHandler{state: branch.SyncState{
+		Phase:            branch.SyncPhaseReady,
+		LastSnapshotName: "mitosis-pool/base@snap-init",
+	}}
+	ts := httptest.NewServer(api.NewRouter(
+		mgr,
+		"test-token",
+		api.WithSyncHandler(sh),
+		api.WithDiffConfig(api.DiffConfig{SnapshotIntervalMinutes: 30}),
+	))
+	defer ts.Close()
+
+	resp := doRequest(t, "GET", ts.URL+"/api/v1/status", "", "test-token")
+	defer resp.Body.Close()
+
+	var result map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	age := int64(result["snapshot_age_seconds"].(float64))
+	if age < int64((2*time.Hour-time.Minute).Seconds()) || age > int64((2*time.Hour+time.Minute).Seconds()) {
+		t.Fatalf("snapshot_age_seconds = %d, want about 7200", age)
+	}
+	if result["snapshot_stale"] != true {
+		t.Fatalf("snapshot_stale = %v, want true", result["snapshot_stale"])
+	}
+}
+
+func TestStatusEndpointReconcilesToNewestZFSSnapshot(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	z := newMockZFS()
+	z.snapshots = []zfs.Snapshot{
+		{Name: "mitosis-pool/base@snap-old", Created: now.Add(-2 * time.Hour)},
+		{Name: "mitosis-pool/base@snap-new", Created: now.Add(-10 * time.Minute)},
+	}
+	mgr := branch.NewManager(z, newMockRuntime(), branch.ManagerConfig{PortRangeStart: 4001, PortRangeEnd: 4010, MaxBranches: 10})
+	lag := 0
+	sh := &mockSyncHandler{state: branch.SyncState{
+		Phase:                 branch.SyncPhaseReady,
+		LastSnapshotName:      "mitosis-pool/base@snap-old",
+		ReplicationRunning:    true,
+		ReplicationLagSeconds: &lag,
+		ReplicationCheckedAt:  now,
+	}}
+	ts := httptest.NewServer(api.NewRouter(
+		mgr,
+		"test-token",
+		api.WithSyncHandler(sh),
+		api.WithDiffConfig(api.DiffConfig{SnapshotIntervalMinutes: 30}),
+	))
+	defer ts.Close()
+
+	resp := doRequest(t, "GET", ts.URL+"/api/v1/status", "", "test-token")
+	defer resp.Body.Close()
+	var result map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		t.Fatal(err)
+	}
+	if result["last_snapshot_name"] != "mitosis-pool/base@snap-new" {
+		t.Fatalf("last_snapshot_name = %v", result["last_snapshot_name"])
+	}
+	if result["snapshot_stale"] != false {
+		t.Fatalf("snapshot_stale = %v, want false", result["snapshot_stale"])
 	}
 }
 

@@ -2,9 +2,38 @@ package setup
 
 import (
 	"encoding/base64"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestProvisionerRunSQLKeepsPasswordOutOfArguments(t *testing.T) {
+	binDir := t.TempDir()
+	argsFile := filepath.Join(t.TempDir(), "args")
+	mysql := filepath.Join(binDir, "mysql")
+	script := `#!/bin/sh
+printf '%s\n' "$@" > "$MITOSIS_TEST_ARGS_FILE"
+test "$MYSQL_PWD" = "admin-secret"
+`
+	if err := os.WriteFile(mysql, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("MITOSIS_TEST_ARGS_FILE", argsFile)
+
+	p := &Provisioner{Host: "db.internal", Port: 3306, User: "admin", Password: "admin-secret"}
+	if _, err := p.RunSQL("SELECT 1"); err != nil {
+		t.Fatal(err)
+	}
+	args, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(args), "admin-secret") || strings.Contains(string(args), "-p") {
+		t.Fatalf("password leaked through mysql arguments: %s", args)
+	}
+}
 
 func TestGeneratePassword_Length(t *testing.T) {
 	pw, err := GeneratePassword()

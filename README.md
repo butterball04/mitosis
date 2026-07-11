@@ -7,40 +7,67 @@ mitosis is a Go CLI and daemon that turns a synced MySQL base dataset into fast,
 Via the [public Homebrew tap](https://github.com/butterball04/homebrew-tap):
 
 ```bash
-brew tap butterball04/tap
-brew install mitosis
+brew install --cask butterball04/tap/mitosis
 ```
 
-This works on macOS (Intel and Apple Silicon) and Linux (amd64 and arm64) via Linuxbrew.
+The cask supports macOS on Intel and Apple Silicon. Linux users can use the
+checksum-verified installer or build from source below.
 
 <details>
 <summary>Alternatives</summary>
 
-**From source (requires Go and access to this private repo):**
+**From source (requires Go 1.25+):**
 
 ```bash
-go install github.com/butterball04/mitosis/cmd/mitosis@latest
+git clone https://github.com/butterball04/mitosis.git
+cd mitosis
+go build -o ./bin/mitosis ./cmd/mitosis
 ```
 
-**Direct install script** (mirrors what the Homebrew tap does, but uses the private GitHub Release endpoint; requires a `GITHUB_TOKEN` with `repo` scope):
+**Checksum-verified release installer:**
 
 ```bash
-GITHUB_TOKEN=<token> bash scripts/install.sh
+curl -fsSL https://raw.githubusercontent.com/butterball04/mitosis/main/scripts/install.sh | sh
 ```
 
 </details>
 
-## 30-second quickstart
+## Production-safe quickstart
 
 ```bash
-mitosis setup           # admin-side, run once on the branch host
-mitosis sync init       # admin-side, pulls data from the source DB
-mitosis init            # client-side, configure ~/.mitosis/config.yaml
-mitosis branch create dev-demo
-mitosis branch connect dev-demo --shell
+# On the private branch host
+sudo mitosis admin host init
+sudo mitosis admin health --config /var/lib/mitosis/server.yaml
+
+# Read-only source checks; run once for each DBA-created identity
+mitosis admin source preflight --role dump \
+  --source-host <approved-read-only-source> --source-user mitosis_dump \
+  --password-aws-ssm <dump-parameter-arn> --ssl-ca <source-ca.pem>
+mitosis admin source preflight --role replication \
+  --source-host <approved-read-only-source> --source-user mitosis_repl \
+  --password-aws-ssm <replication-parameter-arn> --ssl-ca <source-ca.pem>
+
+# Bind existing users by secret reference; this executes no source SQL
+sudo mitosis admin source configure --config /var/lib/mitosis/server.yaml \
+  --source-host <approved-read-only-source> --ssl-ca <source-ca.pem> \
+  --dump-password-aws-ssm <dump-parameter-arn> \
+  --replication-password-aws-ssm <replication-parameter-arn> \
+  --api-token-aws-ssm <api-token-parameter-arn>
+
+sudo mitosis admin sync plan --config /var/lib/mitosis/server.yaml
+mitosis admin sync init --confirm --background
 ```
 
-Full walkthrough: [docs/getting-started.md](docs/getting-started.md)
+Developers then import an operator-generated client bundle and use branches:
+
+```bash
+mitosis configure --bundle developer.bundle.yaml
+mitosis status
+mitosis create dev-demo --ttl 2h
+mitosis exec dev-demo --delete-on-exit -- npm test
+```
+
+Full clean-room walkthrough: [docs/getting-started.md](docs/getting-started.md)
 
 ## Features
 
@@ -49,7 +76,7 @@ Full walkthrough: [docs/getting-started.md](docs/getting-started.md)
 - Sync progress, background sync mode, and repair guidance
 - Branch TTL, naming policy enforcement, and idle suspension controls
 - Human-friendly CLI output plus `--json`, `--quiet`, and `--no-color` modes
-- Terraform, release scripts, and private-repo installation flow
+- Terraform, public GitHub releases, Homebrew, and a verified install script
 
 ## Architecture
 
@@ -70,25 +97,27 @@ Developers / agents using the mitosis CLI
 
 ## Docs
 
+- [docs/oss-v0.3-release-spec.md](docs/oss-v0.3-release-spec.md): first public OSS release gate, architecture, requirements, and delivery plan
 - [docs/getting-started.md](docs/getting-started.md): end-to-end admin and developer onboarding
 - [docs/releasing.md](docs/releasing.md): how to cut a new release
 - [docs/troubleshooting.md](docs/troubleshooting.md): common failures and fixes
-- [docs/v1.5-implementation-prompt.md](docs/v1.5-implementation-prompt.md): implementation checklist
 - [docs/v1-design.md](docs/v1-design.md): detailed design background
 
 ## Commands
 
-- `mitosis setup`: guided server-side configuration
-- `mitosis daemon`: run the API server and background monitors
-- `mitosis sync init|status|snapshot|repair|snapshots`: manage source sync
-- `mitosis branch create|list|connect|delete|suspend|resume`: manage database branches
+- `mitosis create|list|connect|exec|diff|delete`: developer and agent workflows
+- `mitosis admin host init|install-service`: initialize the private branch host
+- `mitosis admin source preflight|grants|configure`: safe source onboarding
+- `mitosis admin client bundle`: generate portable developer configuration
+- `mitosis admin daemon`: run the API server and background monitors
+- `mitosis admin sync init|status|snapshot|repair|snapshots`: manage source sync
 - `mitosis status`: show overall system health and policy state
 - `mitosis doctor`: diagnose host prerequisites and config issues
 
 ## Development
 
 ```bash
-go test ./...
+./scripts/release-gate.sh
 ```
 
 ## Releasing
@@ -109,13 +138,13 @@ git push origin v0.1.1
 GitHub Actions (`.github/workflows/release.yml`) then runs [GoReleaser](https://goreleaser.com), which:
 
 1. Cross-compiles the binary for macOS and Linux on amd64 and arm64.
-2. Uploads tarballs + `checksums.txt` to `s3://mitosis-releases/v0.1.1/` (public, versioned).
-3. Rewrites `Formula/mitosis.rb` in [butterball04/homebrew-tap](https://github.com/butterball04/homebrew-tap) to point at the new version with the new SHA256s, and commits.
+2. Publishes tarballs + `checksums.txt` on the public GitHub Release.
+3. Rewrites `Casks/mitosis.rb` in [butterball04/homebrew-tap](https://github.com/butterball04/homebrew-tap) to point at the new version with the new SHA256s, and commits.
 
 Once the run finishes (~3 minutes), colleagues get the release with:
 
 ```bash
-brew upgrade mitosis
+brew upgrade --cask mitosis
 ```
 
 **Important:** never delete or re-tag a published version. Homebrew caches SHA256s; re-tagging the same version breaks `brew upgrade` for anyone who installed the original.

@@ -23,6 +23,16 @@ type Result struct {
 	Checks []Check
 }
 
+// HasFailures reports whether the host is not ready for server operation.
+func (r Result) HasFailures() bool {
+	for _, check := range r.Checks {
+		if check.Status == StatusFail {
+			return true
+		}
+	}
+	return false
+}
+
 // CommandRunner is a function that executes a command and returns its
 // combined output and any error. Individual check functions accept this
 // so they can be tested without real executables.

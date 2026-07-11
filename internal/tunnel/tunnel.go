@@ -4,18 +4,20 @@ import (
 	"fmt"
 	"net"
 	"os/exec"
+	"strconv"
 	"time"
 )
 
 // Tunnel represents an SSH local port forwarding tunnel.
 type Tunnel struct {
-	LocalHost  string
-	LocalPort  int
-	RemoteHost string
-	RemotePort int
-	SSHUser    string
-	SSHHost    string
-	cmd        *exec.Cmd
+	LocalHost    string
+	LocalPort    int
+	RemoteHost   string
+	RemotePort   int
+	SSHUser      string
+	SSHHost      string
+	IdentityFile string
+	cmd          *exec.Cmd
 }
 
 // NewTunnel creates a Tunnel with a free local port automatically selected.
@@ -36,12 +38,17 @@ func NewTunnel(localHost, remoteHost string, remotePort int, sshUser, sshHost st
 
 // SSHArgs returns the ssh command arguments for the tunnel.
 func (t *Tunnel) SSHArgs() []string {
-	forward := fmt.Sprintf("%s:%d:%s:%d", t.LocalHost, t.LocalPort, t.RemoteHost, t.RemotePort)
-	return []string{
+	forward := net.JoinHostPort(t.LocalHost, strconv.Itoa(t.LocalPort)) + ":" +
+		net.JoinHostPort(t.RemoteHost, strconv.Itoa(t.RemotePort))
+	args := make([]string, 0, 7)
+	if t.IdentityFile != "" {
+		args = append(args, "-i", t.IdentityFile)
+	}
+	return append(args,
 		"-N",
 		"-L", forward,
 		fmt.Sprintf("%s@%s", t.SSHUser, t.SSHHost),
-	}
+	)
 }
 
 // Start starts the SSH tunnel in the background and waits for the local
@@ -58,7 +65,7 @@ func (t *Tunnel) Start() error {
 	}
 
 	// Wait for the local port to become reachable (up to 10 seconds).
-	addr := fmt.Sprintf("%s:%d", t.LocalHost, t.LocalPort)
+	addr := net.JoinHostPort(t.LocalHost, strconv.Itoa(t.LocalPort))
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		conn, err := net.DialTimeout("tcp", addr, 500*time.Millisecond)
@@ -91,6 +98,10 @@ func (t *Tunnel) Stop() error {
 	// a non-zero exit.
 	t.cmd.Wait()
 	return nil
+}
+
+func (t *Tunnel) LocalEndpoint() (string, int) {
+	return t.LocalHost, t.LocalPort
 }
 
 // FindFreePort finds an available TCP port on the given host by binding

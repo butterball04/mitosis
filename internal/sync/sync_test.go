@@ -1,6 +1,7 @@
 package sync_test
 
 import (
+	"strings"
 	"testing"
 
 	mitosync "github.com/butterball04/mitosis/internal/sync"
@@ -36,12 +37,12 @@ func TestParseMydumperMetadataError(t *testing.T) {
 
 func TestMydumperCommand(t *testing.T) {
 	args := mitosync.MydumperArgs(mitosync.DumpConfig{
-		Host:        "mydb.rds.amazonaws.com",
-		Port:        3306,
-		User:        "mitosis",
-		Password:    "secret",
-		Threads:     4,
-		OutputDir:   "/mitosis/dump",
+		Host:      "mydb.rds.amazonaws.com",
+		Port:      3306,
+		User:      "mitosis",
+		Password:  "secret",
+		Threads:   4,
+		OutputDir: "/mitosis/dump",
 	})
 
 	// --ssl is required for Aurora MySQL (caching_sha2_password).
@@ -51,7 +52,6 @@ func TestMydumperCommand(t *testing.T) {
 		"-h", "mydb.rds.amazonaws.com",
 		"-P", "3306",
 		"-u", "mitosis",
-		"-p", "secret",
 		"-t", "4",
 		"--ssl",
 		"--triggers",
@@ -60,6 +60,11 @@ func TestMydumperCommand(t *testing.T) {
 		"--trx-consistency-only",
 		"--regex", `^(?!(mysql|information_schema|performance_schema|sys)\.)`,
 		"-o", "/mitosis/dump",
+	}
+	for _, arg := range args {
+		if strings.Contains(arg, "secret") {
+			t.Fatalf("password leaked into mydumper argument %q", arg)
+		}
 	}
 
 	if len(args) != len(want) {
@@ -74,11 +79,11 @@ func TestMydumperCommand(t *testing.T) {
 
 func TestMyloaderCommand(t *testing.T) {
 	args := mitosync.MyloaderArgs(mitosync.LoadConfig{
-		Host:      "127.0.0.1",
-		Port:      3307,
-		User:      "root",
-		Threads:   4,
-		InputDir:  "/mitosis/dump",
+		Host:     "127.0.0.1",
+		Port:     3307,
+		User:     "root",
+		Threads:  4,
+		InputDir: "/mitosis/dump",
 	})
 
 	want := []string{
@@ -118,6 +123,7 @@ func TestReplicationSQL(t *testing.T) {
 		"CHANGE REPLICATION SOURCE TO",
 		"SOURCE_HOST",
 		"mydb.rds.amazonaws.com",
+		"SOURCE_SSL = 1",
 		"SOURCE_LOG_FILE",
 		"mysql-bin-changelog.000123",
 		"SOURCE_LOG_POS",

@@ -41,6 +41,8 @@ type BranchInfo struct {
 	Host                string  `json:"host"`
 	Port                float64 `json:"port"`
 	User                string  `json:"user"`
+	Username            string  `json:"username,omitempty"`
+	Password            string  `json:"password,omitempty"`
 	Status              string  `json:"status"`
 	DSN                 string  `json:"dsn,omitempty"`
 	ConnectionString    string  `json:"connection_string"`
@@ -112,12 +114,28 @@ func New(baseURL, token string, opts ...ClientOption) *Client {
 }
 
 func (c *Client) CreateBranch(name, fromSnapshot string, ttl ...string) (*BranchInfo, error) {
-	body := map[string]string{"name": name}
+	options := CreateBranchOptions{}
+	if len(ttl) > 0 {
+		options.TTL = ttl[0]
+	}
+	return c.CreateBranchWithOptions(name, fromSnapshot, options)
+}
+
+type CreateBranchOptions struct {
+	TTL        string
+	AllowStale bool
+}
+
+func (c *Client) CreateBranchWithOptions(name, fromSnapshot string, options CreateBranchOptions) (*BranchInfo, error) {
+	body := map[string]any{"name": name}
 	if fromSnapshot != "" {
 		body["from_snapshot"] = fromSnapshot
 	}
-	if len(ttl) > 0 && ttl[0] != "" {
-		body["ttl"] = ttl[0]
+	if options.TTL != "" {
+		body["ttl"] = options.TTL
+	}
+	if options.AllowStale {
+		body["allow_stale"] = true
 	}
 	var result BranchInfo
 	if err := c.post("/api/v1/branches", body, &result); err != nil {

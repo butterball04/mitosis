@@ -21,8 +21,8 @@ func newTestAPI(t *testing.T) *httptest.Server {
 		w.WriteHeader(http.StatusCreated)
 		json.NewEncoder(w).Encode(map[string]any{
 			"name": req["name"], "host": "10.0.1.50", "port": 4001,
-			"user": "root", "status": "running",
-			"connection_string": "mysql://root@10.0.1.50:4001",
+			"user": "root", "username": "root", "password": "branch-secret", "status": "running",
+			"connection_string": "mysql://root:branch-secret@10.0.1.50:4001",
 		})
 	})
 
@@ -101,8 +101,11 @@ func TestClientCreateBranch(t *testing.T) {
 	if b.Port != 4001 {
 		t.Errorf("Port = %v, want 4001", b.Port)
 	}
-	if b.ConnectionString != "mysql://root@10.0.1.50:4001" {
+	if b.ConnectionString != "mysql://root:branch-secret@10.0.1.50:4001" {
 		t.Errorf("ConnectionString = %q", b.ConnectionString)
+	}
+	if b.Username != "root" || b.Password != "branch-secret" {
+		t.Errorf("credentials = %q/%q", b.Username, b.Password)
 	}
 }
 

@@ -32,6 +32,10 @@ type SyncState struct {
 	ThroughputBytesPerSec     float64   `json:"throughput_bytes_per_sec,omitempty"`
 	EstimatedRemainingSeconds int64     `json:"estimated_remaining_seconds,omitempty"`
 	LastSnapshotName          string    `json:"last_snapshot_name,omitempty"`
+	ReplicationRunning        bool      `json:"replication_running"`
+	ReplicationLagSeconds     *int      `json:"replication_lag_seconds,omitempty"`
+	ReplicationCheckedAt      time.Time `json:"replication_checked_at,omitempty"`
+	ReplicationError          string    `json:"replication_error,omitempty"`
 }
 
 // CanInitSync returns nil if sync init is allowed from the current state.
@@ -58,11 +62,15 @@ func (s SyncState) CanSnapshot() error {
 	return nil
 }
 
-// CanRepair returns nil if sync repair is allowed.
-// Repair is only allowed when phase is error and error_class is "replication".
+// CanRepair returns nil if sync repair is allowed. Operators may explicitly
+// reconfigure a channel from ready because older state files did not persist
+// replication health and could report ready while the IO thread was stopped.
 func (s SyncState) CanRepair() error {
+	if s.Phase == SyncPhaseReady {
+		return nil
+	}
 	if s.Phase != SyncPhaseError {
-		return fmt.Errorf("cannot repair: sync phase is %q, must be %q", s.Phase, SyncPhaseError)
+		return fmt.Errorf("cannot repair: sync phase is %q, must be %q or %q", s.Phase, SyncPhaseReady, SyncPhaseError)
 	}
 	if s.ErrorClass != "replication" {
 		return fmt.Errorf("cannot repair: error class is %q, only %q errors are repairable", s.ErrorClass, "replication")

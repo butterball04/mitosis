@@ -71,6 +71,28 @@ func TestResolveTunnelConfig_Valid(t *testing.T) {
 	}
 }
 
+func TestResolveTunnelConfig_ValidSSM(t *testing.T) {
+	cfg := &config.ClientConfig{
+		Connect: config.ConnectConfig{
+			Tunnel: config.TunnelConfig{
+				Enabled:    true,
+				Transport:  "ssm",
+				InstanceID: "i-0123456789abcdef0",
+				AWSRegion:  "us-east-1",
+				LocalHost:  "127.0.0.1",
+			},
+		},
+	}
+
+	got, err := resolveTunnelConfig(cfg)
+	if err != nil {
+		t.Fatalf("resolveTunnelConfig() error: %v", err)
+	}
+	if got.InstanceID != "i-0123456789abcdef0" {
+		t.Fatalf("InstanceID = %q", got.InstanceID)
+	}
+}
+
 func TestConnectHostOverride(t *testing.T) {
 	// Simulate what branchConnectCmd does when connect.host is set
 	info := &client.ConnectInfo{

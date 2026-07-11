@@ -13,7 +13,7 @@ func doctorCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "doctor",
 		Short: "Check system dependencies and configuration",
-		Long:  "Runs diagnostic checks for Docker, ZFS, mydumper, myloader, and server config. Reports pass/fail with actionable messages. Always exits 0.",
+		Long:  "Runs diagnostic checks for Docker, ZFS, mydumper, myloader, and server config. Reports pass/fail with actionable messages and exits nonzero on failure.",
 		Example: strings.TrimSpace(`
   mitosis doctor
   mitosis doctor --config /var/lib/mitosis/server.yaml
@@ -23,33 +23,33 @@ func doctorCmd() *cobra.Command {
 			result := doctor.RunChecks(run, cfgPath)
 
 			if jsonOut {
-				return emitJSON(cmd.OutOrStdout(), result)
-			}
-			if quietOut {
-				return nil
-			}
-
-			fmt.Fprintln(cmd.OutOrStdout(), "mitosis doctor")
-			fmt.Fprintln(cmd.OutOrStdout(), strings.Repeat("-", 40))
-
-			for _, c := range result.Checks {
-				icon := "PASS"
-				if c.Status == doctor.StatusFail {
-					icon = "FAIL"
+				if err := emitJSON(cmd.OutOrStdout(), result); err != nil {
+					return err
 				}
-				fmt.Fprintf(cmd.OutOrStdout(), "  [%s] %s: %s\n", icon, c.Name, c.Message)
-			}
+			} else if !quietOut {
+				fmt.Fprintln(cmd.OutOrStdout(), cmd.CommandPath())
+				fmt.Fprintln(cmd.OutOrStdout(), strings.Repeat("-", 40))
 
-			fmt.Fprintln(cmd.OutOrStdout())
-			passCount := 0
-			for _, c := range result.Checks {
-				if c.Status == doctor.StatusPass {
-					passCount++
+				for _, c := range result.Checks {
+					icon := "PASS"
+					if c.Status == doctor.StatusFail {
+						icon = "FAIL"
+					}
+					fmt.Fprintf(cmd.OutOrStdout(), "  [%s] %s: %s\n", icon, c.Name, c.Message)
 				}
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "%d/%d checks passed\n", passCount, len(result.Checks))
 
-			// Always exit 0 — doctor is a diagnostic tool, not a gate
+				fmt.Fprintln(cmd.OutOrStdout())
+				passCount := 0
+				for _, c := range result.Checks {
+					if c.Status == doctor.StatusPass {
+						passCount++
+					}
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "%d/%d checks passed\n", passCount, len(result.Checks))
+			}
+			if result.HasFailures() {
+				return &cliError{Message: "host health checks failed", Hint: "install the missing prerequisites, then re-run `mitosis admin health`"}
+			}
 			return nil
 		},
 	}

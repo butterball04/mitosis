@@ -210,6 +210,17 @@ func TestQuietSuppressesVersionOutput(t *testing.T) {
 	}
 }
 
+func TestDeriveSystemHealthRejectsStaleSnapshot(t *testing.T) {
+	health := deriveSystemHealth(map[string]any{
+		"sync_phase":          "ready",
+		"replication_running": true,
+		"snapshot_stale":      true,
+	})
+	if health != "unhealthy" {
+		t.Fatalf("health = %q, want unhealthy", health)
+	}
+}
+
 func TestRenderCommandErrorIncludesHint(t *testing.T) {
 	t.Cleanup(resetCLIState)
 	resetCLIState()
@@ -261,8 +272,11 @@ func TestConnectCommandPrintsResumeMessage(t *testing.T) {
 	if !strings.Contains(out.String(), "Resuming branch...") {
 		t.Fatalf("expected connect output to include resume message, got %q", out.String())
 	}
-	if !strings.Contains(out.String(), "mysql://root__feat-1:s3cret-pass@mitosis.internal:3306") {
-		t.Fatalf("expected connect output to include proxy DSN, got %q", out.String())
+	if strings.Contains(out.String(), "s3cret-pass") {
+		t.Fatalf("connect output leaked branch password: %q", out.String())
+	}
+	if !strings.Contains(out.String(), "mysql://root__feat-1:****@mitosis.internal:3306") {
+		t.Fatalf("expected connect output to include redacted proxy DSN, got %q", out.String())
 	}
 }
 

@@ -84,6 +84,23 @@ func TestContainerConfigMapsPort(t *testing.T) {
 	}
 }
 
+func TestContainerPortsBindOnlyToLoopback(t *testing.T) {
+	e := mysql.NewEngine("mitosis/mysql:8.0", "mitosis-net")
+	_, branchHost, _ := e.ContainerConfig("feat-1", "/mitosis/branches/feat-1", 4001, "secret")
+	_, baseHost, _ := e.BaseContainerConfig("/mitosis/base", 3307)
+
+	for name, hostCfg := range map[string]struct {
+		bindings map[string][]string
+	}{
+		"branch": {bindings: map[string][]string{"3306/tcp": {branchHost.PortBindings["3306/tcp"][0].HostIP}}},
+		"base":   {bindings: map[string][]string{"3306/tcp": {baseHost.PortBindings["3306/tcp"][0].HostIP}}},
+	} {
+		if got := hostCfg.bindings["3306/tcp"][0]; got != "127.0.0.1" {
+			t.Errorf("%s HostIP = %q, want 127.0.0.1", name, got)
+		}
+	}
+}
+
 func TestContainerName(t *testing.T) {
 	name := mysql.ContainerName("feat-1")
 	if name != "mitosis-feat-1" {
@@ -107,6 +124,33 @@ func TestBaseContainerConfigUsesServerID999(t *testing.T) {
 	}
 	if !found {
 		t.Error("missing --server-id=999 in base container Cmd")
+	}
+}
+
+func TestBaseContainerConfigEnablesGTIDReplication(t *testing.T) {
+	e := mysql.NewEngine("mitosis/mysql:8.0", "mitosis-net")
+	cfg, _, _ := e.BaseContainerConfig("/mitosis/base", 3307)
+
+	for _, want := range []string{
+		"--log-bin=mitosis-bin",
+		"--gtid-mode=ON",
+		"--enforce-gtid-consistency=ON",
+		"--log-replica-updates=ON",
+		"--replicate-wild-ignore-table=mysql.%",
+		"--replicate-wild-ignore-table=sys.%",
+		"--replicate-wild-ignore-table=performance_schema.%",
+		"--replicate-wild-ignore-table=information_schema.%",
+	} {
+		found := false
+		for _, got := range cfg.Cmd {
+			if got == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("base command missing %q: %v", want, cfg.Cmd)
+		}
 	}
 }
 

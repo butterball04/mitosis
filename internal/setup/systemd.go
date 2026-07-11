@@ -19,8 +19,8 @@ Wants=docker.service
 
 [Service]
 Type=simple
-EnvironmentFile=%s
-ExecStart=/usr/local/bin/mitosis daemon --config %s
+EnvironmentFile=-%s
+ExecStart=/usr/local/bin/mitosis admin daemon --config %s
 Restart=on-failure
 RestartSec=5
 

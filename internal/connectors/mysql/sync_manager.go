@@ -13,9 +13,34 @@ import (
 // mutex and transitions the shared SyncState through the state machine
 // defined in branch/state_v2.go.
 type syncRunner interface {
-	InitialSync() error
+	InitialSync(force bool) error
 	TakeSnapshotV2() (*SnapshotResult, error)
 	StartReplica() error
+	ReplicaStatus() (ReplicationStatus, error)
+}
+
+// RefreshReplication polls the base replica and durably records its health.
+func (sm *SyncManager) RefreshReplication() error {
+	status, err := sm.syncer.ReplicaStatus()
+	now := time.Now()
+
+	sm.stateMu.Lock()
+	sm.state.ReplicationCheckedAt = now
+	if err != nil {
+		sm.state.ReplicationRunning = false
+		sm.state.ReplicationLagSeconds = nil
+		sm.state.ReplicationError = err.Error()
+	} else {
+		sm.state.ReplicationRunning = status.Running
+		sm.state.ReplicationLagSeconds = status.SecondsBehind
+		sm.state.ReplicationError = status.LastError
+	}
+	sm.stateMu.Unlock()
+
+	if persistErr := sm.persist(); persistErr != nil {
+		return fmt.Errorf("persist replication status: %w", persistErr)
+	}
+	return err
 }
 
 type SyncManager struct {
@@ -73,14 +98,14 @@ func (sm *SyncManager) Init(force bool, background bool) error {
 	}
 
 	if background {
-		go sm.runInit()
+		go sm.runInit(force)
 		return nil
 	}
 
-	return sm.runInit()
+	return sm.runInit(force)
 }
 
-func (sm *SyncManager) runInit() error {
+func (sm *SyncManager) runInit(force bool) error {
 	defer sm.mu.Unlock()
 
 	if syncer, ok := sm.syncer.(*Syncer); ok {
@@ -88,7 +113,7 @@ func (sm *SyncManager) runInit() error {
 		defer func() { syncer.Progress = nil }()
 	}
 
-	if err := sm.syncer.InitialSync(); err != nil {
+	if err := sm.syncer.InitialSync(force); err != nil {
 		sm.stateMu.RLock()
 		failedPhase := sm.state.Phase
 		sm.stateMu.RUnlock()
@@ -159,7 +184,26 @@ func (sm *SyncManager) Snapshot() (*SnapshotResult, error) {
 		return nil, err
 	}
 
-	return sm.syncer.TakeSnapshotV2()
+	if err := sm.RefreshReplication(); err != nil {
+		return nil, fmt.Errorf("refresh replication before snapshot: %w", err)
+	}
+	if err := sm.replicationSnapshotEligibility(); err != nil {
+		return nil, err
+	}
+
+	result, err := sm.syncer.TakeSnapshotV2()
+	if err != nil {
+		return nil, err
+	}
+
+	sm.stateMu.Lock()
+	sm.state.LastSnapshotName = result.Name
+	sm.stateMu.Unlock()
+	if err := sm.persist(); err != nil {
+		return result, fmt.Errorf("persist state after snapshot: %w", err)
+	}
+
+	return result, nil
 }
 
 // Repair attempts to reconnect MySQL replication. It is only allowed when
@@ -216,5 +260,21 @@ func (sm *SyncManager) SnapshotNoResult() error {
 func (sm *SyncManager) ShouldAutoSnapshot() bool {
 	sm.stateMu.RLock()
 	defer sm.stateMu.RUnlock()
-	return sm.state.Phase == branch.SyncPhaseReady
+	return sm.state.Phase == branch.SyncPhaseReady &&
+		sm.state.ReplicationRunning &&
+		sm.state.ReplicationLagSeconds != nil &&
+		*sm.state.ReplicationLagSeconds <= 120
+}
+
+func (sm *SyncManager) replicationSnapshotEligibility() error {
+	sm.stateMu.RLock()
+	defer sm.stateMu.RUnlock()
+	status := ReplicationStatus{
+		Running:       sm.state.ReplicationRunning,
+		SecondsBehind: sm.state.ReplicationLagSeconds,
+	}
+	if err := status.SnapshotEligibility(120); err != nil {
+		return fmt.Errorf("cannot snapshot: %w", err)
+	}
+	return nil
 }

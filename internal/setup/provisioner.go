@@ -81,12 +81,19 @@ func (p *Provisioner) RunSQL(sql string) (string, error) {
 		"-h", p.Host,
 		"-P", fmt.Sprintf("%d", p.Port),
 		"-u", p.User,
-		fmt.Sprintf("-p%s", p.Password),
 		"--batch",
 		"--skip-column-names",
 		"-e", sql,
 	}
 	cmd := exec.Command("mysql", args...)
+	const passwordPrefix = "MYSQL_PWD="
+	env := make([]string, 0, len(os.Environ())+1)
+	for _, item := range os.Environ() {
+		if !strings.HasPrefix(item, passwordPrefix) {
+			env = append(env, item)
+		}
+	}
+	cmd.Env = append(env, passwordPrefix+p.Password)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return strings.TrimSpace(string(out)), fmt.Errorf("mysql command failed: %w\nOutput: %s", err, strings.TrimSpace(string(out)))
