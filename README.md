@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/butterball04/mitosis/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/butterball04/mitosis/ci.yml?branch=main&style=flat-square&label=CI"></a>
-  <a href="https://github.com/butterball04/mitosis/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/butterball04/mitosis?display_name=tag&sort=semver&style=flat-square"></a>
+  <a href="https://github.com/butterball04/mitosis/actions/workflows/ci.yml"><img alt="CI checks: tests, race detector, Terraform" src="https://img.shields.io/badge/CI-tests_%7C_race_%7C_Terraform-2b4a3a?style=flat-square&logo=githubactions&logoColor=white"></a>
+  <a href="https://github.com/butterball04/mitosis/releases"><img alt="Project status: pre-1.0" src="https://img.shields.io/badge/status-pre--1.0-b84a2b?style=flat-square"></a>
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-2b4a3a?style=flat-square"></a>
   <a href="SECURITY.md"><img alt="Security policy" src="https://img.shields.io/badge/security-policy-b84a2b?style=flat-square"></a>
   <img alt="Go 1.25" src="https://img.shields.io/badge/Go-1.25-2b4a3a?style=flat-square&logo=go&logoColor=white">
